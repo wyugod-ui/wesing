@@ -55,6 +55,11 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import androidx.media3.common.C
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.datasource.DefaultDataSource
 import com.example.kore.ui.theme.KoreTheme
 import kotlinx.coroutines.*
 import java.io.File
@@ -97,24 +102,98 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
 
     // Preferences setup
     val prefs = remember { context.getSharedPreferences("kore_prefs", Context.MODE_PRIVATE) }
-    val userName = remember { mutableStateOf(prefs.getString("user_name", "张大爷") ?: "张大爷") }
-    val demoVideoUriStr = remember { mutableStateOf(prefs.getString("demo_video_uri", "") ?: "") }
-    val backingVideoUriStr = remember { mutableStateOf(prefs.getString("backing_video_uri", "") ?: "") }
-
-
-    val demoVideoUri = remember {
-        mutableStateOf(if (demoVideoUriStr.value.isNotEmpty()) Uri.parse(demoVideoUriStr.value) else null)
+    val defaultSong = remember {
+        try {
+            context.assets.list("test_streams")
+                ?.mapNotNull { fileName ->
+                    when {
+                        fileName.endsWith("_v.mp4") -> fileName.substringBefore("_v.mp4")
+                        fileName.endsWith("_v.mp3") -> fileName.substringBefore("_v.mp3")
+                        fileName.endsWith("_i.mp3") -> fileName.substringBefore("_i.mp3")
+                        fileName.endsWith("_a.mp3") -> fileName.substringBefore("_a.mp3")
+                        fileName.endsWith("_m.mid") -> fileName.substringBefore("_m.mid")
+                        else -> null
+                    }
+                }
+                ?.firstOrNull() ?: "那声再见从未走远"
+        } catch (e: Exception) {
+            "那声再见从未走远"
+        }
     }
-    val backingVideoUri = remember {
-        mutableStateOf(if (backingVideoUriStr.value.isNotEmpty()) Uri.parse(backingVideoUriStr.value) else null)
+    val userName = remember { mutableStateOf(prefs.getString("user_name", "张大爷") ?: "张大爷") }
+    val videoUriStr = remember { mutableStateOf(prefs.getString("video_uri", "asset:///test_streams/${defaultSong}_v.mp4") ?: "asset:///test_streams/${defaultSong}_v.mp4") }
+    val vocalAudioUriStr = remember { mutableStateOf(prefs.getString("vocal_audio_uri", "asset:///test_streams/${defaultSong}_v.mp3") ?: "asset:///test_streams/${defaultSong}_v.mp3") }
+    val backingAudioUriStr = remember { mutableStateOf(prefs.getString("backing_audio_uri", "asset:///test_streams/${defaultSong}_i.mp3") ?: "asset:///test_streams/${defaultSong}_i.mp3") }
+    val practiceAudioUriStr = remember { mutableStateOf(prefs.getString("practice_audio_uri", "asset:///test_streams/${defaultSong}_a.mp3") ?: "asset:///test_streams/${defaultSong}_a.mp3") }
+
+    val videoUri = remember {
+        mutableStateOf(if (videoUriStr.value.isNotEmpty()) Uri.parse(videoUriStr.value) else null)
+    }
+    val vocalAudioUri = remember {
+        mutableStateOf(if (vocalAudioUriStr.value.isNotEmpty()) Uri.parse(vocalAudioUriStr.value) else null)
+    }
+    val backingAudioUri = remember {
+        mutableStateOf(if (backingAudioUriStr.value.isNotEmpty()) Uri.parse(backingAudioUriStr.value) else null)
+    }
+    val practiceAudioUri = remember {
+        mutableStateOf(if (practiceAudioUriStr.value.isNotEmpty()) Uri.parse(practiceAudioUriStr.value) else null)
     }
 
     // Main Interactive States
-    val songTitle = remember { mutableStateOf("最亲爱的人") }
-    val isAccompanimentMode = remember { mutableStateOf(false) } // False = Demo/范唱, True = Accompaniment/伴奏
+    val songTitle = remember { mutableStateOf(prefs.getString("song_title", defaultSong) ?: defaultSong) }
+    val audioTrackMode = remember { mutableStateOf("vocal") } // "vocal" (人声示范), "backing" (伴奏示范), "practice" (练习示范)
+    val addedAudioSources = remember { mutableStateListOf<String>() }
     val isRecording = remember { mutableStateOf(false) }
+    val isRecordingPaused = remember { mutableStateOf(false) }
+    val isProcessingAudio = remember { mutableStateOf(false) }
     val showPlayerControls = remember { mutableStateOf(true) } // Controls visible or hidden
     val currentAmplitude = remember { mutableFloatStateOf(0f) }
+
+    // Song files existence states
+    val hasVideoFile = remember { mutableStateOf(false) }
+    val hasVocalFile = remember { mutableStateOf(false) }
+    val hasBackingFile = remember { mutableStateOf(false) }
+    val hasPracticeFile = remember { mutableStateOf(false) }
+    val hasMidiFile = remember { mutableStateOf(false) }
+
+    // Dynamic scanning of song files on change
+    LaunchedEffect(songTitle.value) {
+        val assetsList = try {
+            context.assets.list("test_streams") ?: emptyArray()
+        } catch (e: Exception) {
+            emptyArray()
+        }
+        val song = songTitle.value
+        hasVideoFile.value = assetsList.contains("${song}_v.mp4")
+        hasVocalFile.value = assetsList.contains("${song}_v.mp3")
+        hasBackingFile.value = assetsList.contains("${song}_i.mp3")
+        hasPracticeFile.value = assetsList.contains("${song}_a.mp3")
+        hasMidiFile.value = assetsList.contains("${song}_m.mid")
+    }
+
+    // Audio track selection safety drift
+    LaunchedEffect(hasVocalFile.value, hasBackingFile.value, hasPracticeFile.value) {
+        val currentMode = audioTrackMode.value
+        if (currentMode == "vocal" && !hasVocalFile.value) {
+            if (hasBackingFile.value) {
+                audioTrackMode.value = "backing"
+            } else if (hasPracticeFile.value) {
+                audioTrackMode.value = "practice"
+            }
+        } else if (currentMode == "backing" && !hasBackingFile.value) {
+            if (hasVocalFile.value) {
+                audioTrackMode.value = "vocal"
+            } else if (hasPracticeFile.value) {
+                audioTrackMode.value = "practice"
+            }
+        } else if (currentMode == "practice" && !hasPracticeFile.value) {
+            if (hasBackingFile.value) {
+                audioTrackMode.value = "backing"
+            } else if (hasVocalFile.value) {
+                audioTrackMode.value = "vocal"
+            }
+        }
+    }
 
     // Dialog Toggle States
     val showSongSelectorDialog = remember { mutableStateOf(false) }
@@ -125,6 +204,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
     val calibrationError = remember { mutableStateOf<String?>(null) }
     val showSettingsDialog = remember { mutableStateOf(false) }
     val showWorksManager = remember { mutableStateOf(false) }
+    val debugPitchMode = remember { mutableStateOf(prefs.getBoolean("debug_pitch_mode", false)) }
 
     // ExoPlayer States
     val isPlaying = remember { mutableStateOf(false) }
@@ -135,6 +215,17 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
     // Saved audio file descriptors
     val lastSavedFilePath = remember { mutableStateOf("") }
     val lastSavedFileName = remember { mutableStateOf("") }
+
+    // MIDI & Real-time Scoring States
+    val liveScore = remember { mutableIntStateOf(0) }
+    val maxScore = remember { mutableIntStateOf(0) }
+    var lastMidiTimeline by remember { mutableStateOf<List<com.example.kore.midi.StandardMidiNote>?>(null) }
+    val liveRating = remember { mutableStateOf<com.example.kore.midi.ScoreState?>(null) }
+    val userPitchMidi = remember { mutableIntStateOf(0) }
+    val expectedPitchMidi = remember { mutableIntStateOf(0) }
+    val pitchDeviation = remember { mutableFloatStateOf(0f) }
+    val userPitchFloat = remember { mutableFloatStateOf(0f) }
+    var scoreEngine: com.example.kore.midi.MidiScoreEngine? by remember { mutableStateOf(null) }
 
     // Cache file descriptor
     val activeTempFile = remember { File(context.cacheDir, "temp_mic_recording.raw") }
@@ -166,32 +257,16 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
         }
     }
 
-    // File Pickers (Invoked inside the "选歌" Dialog)
-    val demoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            demoVideoUri.value = uri
-            prefs.edit().putString("demo_video_uri", uri.toString()).apply()
-            Toast.makeText(context, "范唱视频导入成功", Toast.LENGTH_SHORT).show()
-        }
-    }
 
-    val backingPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            backingVideoUri.value = uri
-            prefs.edit().putString("backing_video_uri", uri.toString()).apply()
-            Toast.makeText(context, "伴奏视频导入成功", Toast.LENGTH_SHORT).show()
-        }
-    }
 
     // Listen to video progress transitions & STATE_ENDED auto-stop
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying.value = playing
+                if (isRecording.value) {
+                    isRecordingPaused.value = !playing
+                }
             }
 
             override fun onPlaybackStateChanged(state: Int) {
@@ -200,8 +275,10 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                     duration.longValue = exoPlayer.duration.coerceAtLeast(0L)
                 } else if (state == Player.STATE_ENDED) {
                     // Situation B: Auto-stop and save when playback reaches end
-                    if (isRecording.value) {
+                    if (isRecording.value && !isProcessingAudio.value) {
+                        isProcessingAudio.value = true
                         isRecording.value = false
+                        isRecordingPaused.value = false
                         showPlayerControls.value = true
                         exoPlayer.pause()
                         
@@ -218,7 +295,11 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                             onSaveComplete = { file, name ->
                                 lastSavedFilePath.value = file.absolutePath
                                 lastSavedFileName.value = name
+                                isProcessingAudio.value = false
                                 showShareDialog.value = true
+                            },
+                            onSaveError = {
+                                isProcessingAudio.value = false
                             }
                         )
                     }
@@ -236,6 +317,21 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
         }
     }
 
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+                if (isRecording.value && !isRecordingPaused.value) {
+                    exoPlayer.pause()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     // Slide progress bar update loop
     LaunchedEffect(isPlaying.value) {
         if (isPlaying.value) {
@@ -246,15 +342,64 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
         }
     }
 
-    // Media file loading matching mode switch (Seamless with position retention)
-    LaunchedEffect(isAccompanimentMode.value, demoVideoUri.value, backingVideoUri.value) {
+    // Media file loading and merging source setup
+    LaunchedEffect(videoUri.value, vocalAudioUri.value, backingAudioUri.value, practiceAudioUri.value,
+                   hasVideoFile.value, hasVocalFile.value, hasBackingFile.value, hasPracticeFile.value) {
         val currentPos = exoPlayer.currentPosition
         val wasPlaying = exoPlayer.isPlaying
 
-        exoPlayer.clearMediaItems()
-        val targetUri = if (isAccompanimentMode.value) backingVideoUri.value else demoVideoUri.value
-        if (targetUri != null) {
-            exoPlayer.setMediaItem(MediaItem.fromUri(targetUri))
+        val vUri = if (hasVideoFile.value) videoUri.value else null
+        val vocUri = if (hasVocalFile.value) vocalAudioUri.value else null
+        val bgUri = if (hasBackingFile.value) backingAudioUri.value else null
+        val pracUri = if (hasPracticeFile.value) practiceAudioUri.value else null
+
+        if (vUri != null) {
+            val dataSourceFactory = DefaultDataSource.Factory(context)
+            val mediaSourceFactory = ProgressiveMediaSource.Factory(dataSourceFactory)
+            
+            val videoSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(vUri))
+            
+            val sources = mutableListOf<androidx.media3.exoplayer.source.MediaSource>(videoSource)
+            addedAudioSources.clear()
+            
+            if (vocUri != null) {
+                val vocalSource = mediaSourceFactory.createMediaSource(
+                    MediaItem.Builder()
+                        .setUri(vocUri)
+                        .setMediaId("vocal")
+                        .build()
+                )
+                sources.add(vocalSource)
+                addedAudioSources.add("vocal")
+            }
+            if (bgUri != null) {
+                val backingSource = mediaSourceFactory.createMediaSource(
+                    MediaItem.Builder()
+                        .setUri(bgUri)
+                        .setMediaId("backing")
+                        .build()
+                )
+                sources.add(backingSource)
+                addedAudioSources.add("backing")
+            }
+            if (pracUri != null) {
+                val practiceSource = mediaSourceFactory.createMediaSource(
+                    MediaItem.Builder()
+                        .setUri(pracUri)
+                        .setMediaId("practice")
+                        .build()
+                )
+                sources.add(practiceSource)
+                addedAudioSources.add("practice")
+            }
+
+            val mediaSource = if (sources.size > 1) {
+                MergingMediaSource(*sources.toTypedArray())
+            } else {
+                videoSource
+            }
+
+            exoPlayer.setMediaSource(mediaSource)
             exoPlayer.prepare()
             if (currentPos > 0L) {
                 exoPlayer.seekTo(currentPos)
@@ -263,6 +408,36 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                 exoPlayer.play()
             } else {
                 exoPlayer.pause()
+            }
+        } else {
+            exoPlayer.clearMediaItems()
+            addedAudioSources.clear()
+        }
+    }
+
+    // Seamless track selection for Vocal, Backing or Practice
+    LaunchedEffect(audioTrackMode.value, addedAudioSources.toList(), exoPlayer.currentTracks) {
+        val tracks = exoPlayer.currentTracks
+        val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        
+        if (audioGroups.isEmpty()) return@LaunchedEffect
+        
+        // Determine if video source has an audio track
+        val videoHasAudio = audioGroups.size > addedAudioSources.size
+        
+        val targetMode = audioTrackMode.value
+        val targetIndexInAdded = addedAudioSources.indexOf(targetMode)
+        
+        if (targetIndexInAdded != -1) {
+            val targetGroupIndex = if (videoHasAudio) targetIndexInAdded + 1 else targetIndexInAdded
+            if (targetGroupIndex in audioGroups.indices) {
+                val targetGroup = audioGroups[targetGroupIndex]
+                val override = TrackSelectionOverride(targetGroup.mediaTrackGroup, 0)
+                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                    .buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .addOverride(override)
+                    .build()
             }
         }
     }
@@ -277,25 +452,71 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
         }
 
         isRecording.value = true
+        isRecordingPaused.value = false
         showPlayerControls.value = false
 
         // Force player to 0 and begin playback
         exoPlayer.seekTo(0)
         exoPlayer.play()
 
+        // Initialize score engine and reset scoring states
+        val systemLatencyMs = if (AudioCalibrator.getCalibratedLatency(context) > 0) {
+            AudioCalibrator.getCalibratedLatency(context)
+        } else {
+            estimateAudioLatency(context)
+        }
+        val midiTimeline = loadMidiTimeline(context, songTitle.value)
+        val engineInstance = com.example.kore.midi.MidiScoreEngine(midiTimeline, systemLatencyMs)
+        scoreEngine = engineInstance
+
+        // Calculate maxScore only if midiTimeline changes (to avoid redundant calculations)
+        if (midiTimeline != lastMidiTimeline) {
+            lastMidiTimeline = midiTimeline
+            val sampleRate = prefs.getInt("audio_sample_rate", 44100)
+            val channelConfig = android.media.AudioFormat.CHANNEL_IN_MONO
+            val audioFormat = android.media.AudioFormat.ENCODING_PCM_16BIT
+            val minBufferSize = android.media.AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+            val bufferSize = (minBufferSize * 2).coerceAtLeast(2048)
+            maxScore.intValue = engineInstance.calculateMaxPerfectScore(sampleRate, bufferSize)
+        }
+
+        liveScore.intValue = 0
+        liveRating.value = null
+        userPitchMidi.intValue = 0
+        expectedPitchMidi.intValue = 0
+        pitchDeviation.floatValue = 0f
+        userPitchFloat.floatValue = 0f
+
         // Kick off AudioRecord standard recorder
         startAudioRecording(
             context = context,
             tempFile = activeTempFile,
             isRecordingState = isRecording,
-            currentAmplitude = currentAmplitude
+            isRecordingPausedState = isRecordingPaused,
+            currentAmplitude = currentAmplitude,
+            getCurrentPosition = { exoPlayer.currentPosition },
+            scoreEngine = engineInstance,
+            onScoreUpdated = { result, userPitchFloatVal ->
+                liveRating.value = result.scoreState
+                userPitchMidi.intValue = result.currentPitch
+                expectedPitchMidi.intValue = result.expectedPitch
+                pitchDeviation.floatValue = result.pitchDeviation
+                userPitchFloat.floatValue = userPitchFloatVal
+                
+                // Increment total score
+                if (result.scoreDelta > 0) {
+                    liveScore.intValue += result.scoreDelta
+                }
+            }
         )
     }
 
     // Stop Recording helper
     fun stopRecordingFlow() {
-        if (!isRecording.value) return
+        if (!isRecording.value || isProcessingAudio.value) return
+        isProcessingAudio.value = true
         isRecording.value = false
+        isRecordingPaused.value = false
         showPlayerControls.value = true
         exoPlayer.pause()
 
@@ -312,7 +533,11 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
             onSaveComplete = { file, name ->
                 lastSavedFilePath.value = file.absolutePath
                 lastSavedFileName.value = name
+                isProcessingAudio.value = false
                 showShareDialog.value = true
+            },
+            onSaveError = {
+                isProcessingAudio.value = false
             }
         )
     }
@@ -327,10 +552,19 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
         } catch (e: Exception) {
             e.printStackTrace()
         }
+        try {
+            activeAec?.release()
+            activeAec = null
+            activeNs?.release()
+            activeNs = null
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
         activeRecordJob?.cancel()
         activeRecordJob = null
         
         currentAmplitude.value = 0f
+        isRecordingPaused.value = false
 
         if (activeTempFile.exists()) {
             activeTempFile.delete()
@@ -364,38 +598,200 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
         SettingsScreen(
             context = context,
             prefs = prefs,
-            songTitle = songTitle,
-            demoVideoUri = demoVideoUri,
-            backingVideoUri = backingVideoUri,
-            demoPickerLauncher = demoPickerLauncher,
-            backingPickerLauncher = backingPickerLauncher,
             showCalibrationDialog = showCalibrationDialog,
             isCalibrating = isCalibrating,
             calibrationResult = calibrationResult,
             calibrationError = calibrationError,
             coroutineScope = coroutineScope,
+            debugPitchMode = debugPitchMode,
             modifier = modifier,
             onBack = { showSettingsDialog.value = false },
             onNavigateToWorks = { showWorksManager.value = true }
         )
     } else {
-        // Full Screen Container with WeSing Solid Dark background
+        // Full Screen Container with WeSing Starry Dark gradient background
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .background(Color(0xFF121214))
+                .background(
+                    brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                        colors = listOf(Color(0xFF1E1A2A), Color(0xFF110E1B))
+                    )
+                )
         ) {
         Column(
             modifier = Modifier.fillMaxSize()
         ) {
+            // 0. Top Header Bar containing Back button, Song Title and More options
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                IconButton(
+                    onClick = { (context as? ComponentActivity)?.onBackPressedDispatcher?.onBackPressed() },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ArrowBack,
+                        contentDescription = "返回",
+                        tint = Color.White
+                    )
+                }
+
+                Text(
+                    text = songTitle.value.ifEmpty { "未选择歌曲" },
+                    color = Color.White,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f)
+                )
+
+                var showMoreMenu by remember { mutableStateOf(false) }
+                Box {
+                    IconButton(
+                        onClick = { showMoreMenu = true },
+                        enabled = !isProcessingAudio.value,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "更多",
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = showMoreMenu,
+                        onDismissRequest = { showMoreMenu = false },
+                        modifier = Modifier.background(Color(0xFF1E1E24))
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("设置", color = Color.White) },
+                            onClick = {
+                                showMoreMenu = false
+                                showSettingsDialog.value = true
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Real-time Score Progress capsule
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Score Progress capsule
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp)
+                        .background(Color.White.copy(alpha = 0.1f), shape = RoundedCornerShape(17.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.15f), shape = RoundedCornerShape(17.dp))
+                        .padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // Avatar box
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .background(Color(0xFFE0E0E0), shape = CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Person,
+                            contentDescription = null,
+                            tint = Color(0xFF616161),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+
+                    // Score
+                    Text(
+                        text = "${liveScore.intValue}",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Black
+                    )
+
+                    // Progress bar
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(4.dp)
+                            .background(Color.White.copy(alpha = 0.2f), shape = RoundedCornerShape(2.dp))
+                    ) {
+                        val ratio = (liveScore.intValue.toFloat() / maxScore.intValue.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(ratio)
+                                .background(Color(0xFFFFB300), shape = RoundedCornerShape(2.dp))
+                        )
+                    }
+
+                    // Level/grade target
+                    val currentPercentage = (liveScore.intValue.toFloat() / maxScore.intValue.coerceAtLeast(1).toFloat() * 100f)
+                    val nextGrade = when {
+                        currentPercentage >= 95f -> "SSS"
+                        currentPercentage >= 90f -> "SS"
+                        currentPercentage >= 80f -> "S"
+                        currentPercentage >= 70f -> "A"
+                        currentPercentage >= 60f -> "B"
+                        else -> "C"
+                    }
+                    Text(
+                        text = nextGrade,
+                        color = Color(0xFFFFCC00),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(end = 8.dp)
+                    )
+                }
+            }
+
+            // All-in-one Scrolling MIDI Pitch Canvas (occupying the space above the video)
+            if (isRecording.value && hasMidiFile.value) {
+                val systemLatencyMs = if (AudioCalibrator.getCalibratedLatency(context) > 0) {
+                    AudioCalibrator.getCalibratedLatency(context)
+                } else {
+                    estimateAudioLatency(context)
+                }
+                val midiTimeline = remember(songTitle.value) { loadMidiTimeline(context, songTitle.value) }
+                ScrollingPitchTimeline(
+                    currentPositionMs = currentPosition.longValue,
+                    latencyMs = systemLatencyMs,
+                    midiTimeline = midiTimeline,
+                    userPitch = if (userPitchFloat.floatValue > 0f && !isRecordingPaused.value) userPitchFloat.floatValue else -1f,
+                    pitchDeviation = pitchDeviation.floatValue,
+                    liveScore = liveScore.intValue,
+                    maxScore = maxScore.intValue,
+                    liveRating = liveRating.value,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .background(Color(0xFF0F0F12))
+                )
+            }
+
             // 1. Core Video / Sheet music scroll area (fills remaining top height)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .clickable {
+                    .clickable(enabled = !isProcessingAudio.value) {
                         // Clicking anywhere on the video area toggles Play/Pause naturally
-                        val targetUri = if (isAccompanimentMode.value) backingVideoUri.value else demoVideoUri.value
+                        val targetUri = videoUri.value
                         if (targetUri != null) {
                             if (isPlaying.value) {
                                 exoPlayer.pause()
@@ -410,8 +806,8 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                     },
                 contentAlignment = Alignment.Center
             ) {
-                val activeUri = if (isAccompanimentMode.value) backingVideoUri.value else demoVideoUri.value
-                if (activeUri != null) {
+                val activeUri = videoUri.value
+                if (activeUri != null && hasVideoFile.value) {
                     AndroidView(
                         factory = { ctx ->
                             PlayerView(ctx).apply {
@@ -447,7 +843,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            "请点击下方的 [选歌] 按钮来导入本地简谱 MP4",
+                            "请点击下方的 [选歌] 按钮来导入本地视频与音频",
                             color = Color.Gray,
                             fontSize = 13.sp,
                             textAlign = TextAlign.Center
@@ -469,7 +865,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         // Play/Pause Button on the bottom-left corner!
                         IconButton(
                             onClick = {
-                                val targetUri = if (isAccompanimentMode.value) backingVideoUri.value else demoVideoUri.value
+                                val targetUri = videoUri.value
                                 if (targetUri != null) {
                                     if (isPlaying.value) {
                                         exoPlayer.pause()
@@ -507,230 +903,380 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         )
                     }
                 }
+
+                // Real-time pitch debug panel
+                if (debugPitchMode.value && isRecording.value && hasMidiFile.value) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color.Black.copy(alpha = 0.75f)),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF6200EE)),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 8.dp)
+                            .width(280.dp),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "实时音高调试面板",
+                                color = Color(0xFFFFCC00),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.fillMaxWidth(),
+                                textAlign = TextAlign.Center
+                            )
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.15f))
+                            
+                            // Expected Pitch row
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("期待音高 (Expected):", color = Color.Gray, fontSize = 11.sp)
+                                val expMidi = expectedPitchMidi.intValue
+                                val expHz = if (expMidi > 0) {
+                                    val hz = 440.0 * Math.pow(2.0, (expMidi - 69.0) / 12.0)
+                                    String.format(java.util.Locale.US, "%.1f Hz", hz)
+                                } else "0.0 Hz"
+                                Text(
+                                    text = if (expMidi > 0) "${midiToNoteName(expMidi)} (MIDI $expMidi) | $expHz" else "无音符",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            
+                            // User Pitch row
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("用户发声 (User):", color = Color.Gray, fontSize = 11.sp)
+                                val usrPitch = userPitchFloat.floatValue
+                                val usrMidi = userPitchMidi.intValue
+                                val usrHz = if (usrPitch > 0f) {
+                                    val hz = 440.0 * Math.pow(2.0, (usrPitch - 69.0) / 12.0)
+                                    String.format(java.util.Locale.US, "%.1f Hz", hz)
+                                } else "0.0 Hz"
+                                Text(
+                                    text = if (usrPitch > 0f) "${midiToNoteName(usrMidi)} (MIDI ${String.format(java.util.Locale.US, "%.1f", usrPitch)}) | $usrHz" else "未发声",
+                                    color = if (usrPitch > 0f) Color(0xFF34C759) else Color.LightGray,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            
+                            // Deviation row
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("音高偏差 (Deviation):", color = Color.Gray, fontSize = 11.sp)
+                                val dev = pitchDeviation.floatValue
+                                val devText = if (userPitchFloat.floatValue > 0f) {
+                                    val cents = Math.round(dev * 100)
+                                    if (cents > 0) "+$cents 音分 (半音: +${String.format(java.util.Locale.US, "%.2f", dev)})"
+                                    else "$cents 音分 (半音: ${String.format(java.util.Locale.US, "%.2f", dev)})"
+                                } else "N/A"
+                                val devColor = if (userPitchFloat.floatValue > 0f) {
+                                    if (Math.abs(dev) <= 0.3f) Color(0xFFFF9500)
+                                    else if (Math.abs(dev) <= 1.0f) Color(0xFF34C759)
+                                    else Color(0xFFFF3B30)
+                                } else Color.LightGray
+                                Text(
+                                    text = devText,
+                                    color = devColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
-            // 3. WeSing Classic 5-Button Console + Centered Playback duration below (locked to bottom, height 160dp)
+            // 3. WeSing Classic Transparent Console (height 140dp)
+            val centerScale = if (isRecording.value && !isRecordingPaused.value) {
+                1f + currentAmplitude.floatValue * 0.3f
+            } else {
+                1f
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(160.dp)
-                    .background(Color(0xFF0F0F12))
-                    .padding(vertical = 12.dp),
+                    .height(140.dp)
+                    .background(Color.Transparent)
+                    .padding(vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                // Horizontal Layout of Five buttons
+                // Horizontal Row of Five buttons
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Button 1: 原唱 (Original vocal toggle)
-                    val originalActive = !isAccompanimentMode.value
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .clickable {
-                                isAccompanimentMode.value = !isAccompanimentMode.value
-                            }
-                            .padding(8.dp)
+                    // Button 1: 原唱 (DropdownMenu for vocal/backing/practice guide track)
+                    var showAudioSourceMenu by remember { mutableStateOf(false) }
+                    val currentSourceLabel = when (audioTrackMode.value) {
+                        "vocal" -> "人声示范"
+                        "backing" -> "伴奏示范"
+                        "practice" -> "练习示范"
+                        else -> "原唱"
+                    }
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                            contentDescription = "原唱开关",
-                            tint = if (originalActive) Color.White else Color(0xFF8E8E93),
-                            modifier = Modifier.size(28.dp)
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            "原唱",
-                            color = if (originalActive) Color.White else Color(0xFF8E8E93),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !isProcessingAudio.value) {
+                                    showAudioSourceMenu = true
+                                }
+                                .padding(vertical = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = "原唱",
+                                tint = if (audioTrackMode.value != "backing") Color(0xFFFFCC00) else Color.White,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = currentSourceLabel,
+                                color = if (audioTrackMode.value != "backing") Color(0xFFFFCC00) else Color.White.copy(alpha = 0.8f),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+
+                        DropdownMenu(
+                            expanded = showAudioSourceMenu,
+                            onDismissRequest = { showAudioSourceMenu = false },
+                            modifier = Modifier.background(Color(0xFF1E1E24))
+                        ) {
+                            if (hasVocalFile.value) {
+                                DropdownMenuItem(
+                                    text = { Text("人声示范", color = Color.White, fontSize = 14.sp) },
+                                    onClick = {
+                                        audioTrackMode.value = "vocal"
+                                        showAudioSourceMenu = false
+                                    }
+                                )
+                            }
+                            if (hasBackingFile.value) {
+                                DropdownMenuItem(
+                                    text = { Text("伴奏示范", color = Color.White, fontSize = 14.sp) },
+                                    onClick = {
+                                        audioTrackMode.value = "backing"
+                                        showAudioSourceMenu = false
+                                    }
+                                )
+                            }
+                            if (hasPracticeFile.value) {
+                                DropdownMenuItem(
+                                    text = { Text("练习示范", color = Color.White, fontSize = 14.sp) },
+                                    onClick = {
+                                        audioTrackMode.value = "practice"
+                                        showAudioSourceMenu = false
+                                    }
+                                )
+                            }
+                        }
                     }
 
-                    // Button 2: 选歌 (Folder select)
+                    // Button 2: 选歌 (Select Song)
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .clickable {
+                            .weight(1f)
+                            .clickable(enabled = !isProcessingAudio.value) {
                                 showSongSelectorDialog.value = true
                             }
-                            .padding(8.dp)
+                            .padding(vertical = 8.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.FolderOpen,
                             contentDescription = "选歌",
-                            tint = Color(0xFF8E8E93),
-                            modifier = Modifier.size(28.dp)
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp)
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            "选歌",
-                            color = Color(0xFF8E8E93),
+                            text = "选歌",
+                            color = Color.White.copy(alpha = 0.8f),
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
                         )
                     }
 
-                    // Button 3 (Center): 麦克风录音键 (Large circular record control)
-                    val micScale = if (isRecording.value) {
-                        1f + currentAmplitude.floatValue * 0.35f
-                    } else {
-                        1f
-                    }
+                    // Button 3 (Center): Large Double-Ring Recording/Pause control
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(horizontal = 4.dp)
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 4.dp)
                     ) {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(64.dp)
-                                .scale(micScale)
-                                .border(
-                                    width = 3.dp,
-                                    color = if (isRecording.value) Color.Red.copy(alpha = breathingAlpha) else Color.Transparent,
-                                    shape = CircleShape
-                                )
-                                .clip(CircleShape)
-                                .background(Color.Red)
-                                .clickable {
+                                .size(72.dp)
+                                .scale(centerScale)
+                                .clickable(enabled = !isProcessingAudio.value) {
                                     if (isRecording.value) {
-                                        stopRecordingFlow()
+                                        if (isRecordingPaused.value) {
+                                            isRecordingPaused.value = false
+                                            exoPlayer.play()
+                                        } else {
+                                            isRecordingPaused.value = true
+                                            exoPlayer.pause()
+                                        }
                                     } else {
                                         startRecordingFlow()
                                     }
                                 }
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Mic,
-                                contentDescription = "录音开关",
-                                tint = Color.White,
-                                modifier = Modifier.size(32.dp)
+                            // Outer thin ring
+                            Box(
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .border(1.5.dp, Color.White.copy(alpha = 0.4f), CircleShape)
                             )
+                            // Inner solid red/coral circle
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .background(Color(0xFFFF3C55), CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = if (isRecording.value && !isRecordingPaused.value) Icons.Default.Pause else Icons.Default.Mic,
+                                    contentDescription = "播放暂停",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.height(4.dp))
+                        val micLabel = if (isRecording.value) {
+                            if (isRecordingPaused.value) "继续录音" else "暂停"
+                        } else {
+                            "开始录音"
+                        }
                         Text(
-                            text = if (isRecording.value) "暂停" else "开始录音",
-                            color = Color(0xFFFF4D4D),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
+                            text = micLabel,
+                            color = Color(0xFFFF3C55),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
                         )
                     }
 
                     // Button 4: 重录 (Reset current session)
+                    val canReRecord = isRecording.value
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .clickable {
-                                if (isRecording.value) {
-                                    reRecordFlow()
-                                } else {
-                                    Toast.makeText(context, "请先点击红色按钮开始录音", Toast.LENGTH_SHORT).show()
-                                }
+                            .weight(1f)
+                            .clickable(enabled = canReRecord && !isProcessingAudio.value) {
+                                reRecordFlow()
                             }
-                            .padding(8.dp)
+                            .padding(vertical = 8.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
                             contentDescription = "重录",
-                            tint = if (isRecording.value) Color.White else Color(0x33FFFFFF),
-                            modifier = Modifier.size(28.dp)
+                            tint = if (canReRecord) Color.White else Color.White.copy(alpha = 0.3f),
+                            modifier = Modifier.size(24.dp)
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            "重录",
-                            color = if (isRecording.value) Color.White else Color(0x33FFFFFF),
+                            text = "重录",
+                            color = if (canReRecord) Color.White.copy(alpha = 0.8f) else Color.White.copy(alpha = 0.3f),
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
                         )
                     }
 
                     // Button 5: 完成 (Save and popup dialog)
+                    val canFinish = isRecording.value || lastSavedFilePath.value.isNotEmpty()
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .clickable {
+                            .weight(1f)
+                            .clickable(enabled = canFinish && !isProcessingAudio.value) {
                                 if (isRecording.value) {
                                     stopRecordingFlow()
                                 } else {
-                                    // If already recorded but inactive
-                                    if (lastSavedFilePath.value.isNotEmpty()) {
-                                        showShareDialog.value = true
-                                    } else {
-                                        Toast.makeText(context, "请录音完成后再点击完成", Toast.LENGTH_SHORT).show()
-                                    }
+                                    showShareDialog.value = true
                                 }
                             }
-                            .padding(8.dp)
+                            .padding(vertical = 8.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.CheckCircle,
+                            imageVector = Icons.Default.Check,
                             contentDescription = "完成",
-                            tint = if (isRecording.value || lastSavedFilePath.value.isNotEmpty()) Color.Green else Color(0x33FFFFFF),
-                            modifier = Modifier.size(28.dp)
+                            tint = if (canFinish) Color.White else Color.White.copy(alpha = 0.3f),
+                            modifier = Modifier.size(24.dp)
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            "完成",
-                            color = if (isRecording.value || lastSavedFilePath.value.isNotEmpty()) Color.White else Color(0x33FFFFFF),
+                            text = "完成",
+                            color = if (canFinish) Color.White.copy(alpha = 0.8f) else Color.White.copy(alpha = 0.3f),
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
                         )
                     }
                 }
 
-                // Centered Duration label at the absolute bottom
-                Text(
-                    text = "${formatTime(currentPosition.longValue)} / ${formatTime(duration.longValue)}",
-                    color = Color(0x99FFFFFF),
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(bottom = 2.dp)
-                )
+                // Centered Duration label at the bottom
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(bottom = 4.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = formatTime(currentPosition.longValue),
+                        color = Color.White.copy(alpha = 0.5f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.width(50.dp)
+                    )
+                    Text(
+                        text = "/",
+                        color = Color.White.copy(alpha = 0.5f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.width(16.dp)
+                    )
+                    Text(
+                        text = formatTime(duration.longValue),
+                        color = Color.White.copy(alpha = 0.5f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Start,
+                        modifier = Modifier.width(50.dp)
+                    )
+                }
             }
         }
 
-        // 4. Top-Left Floating Overlay: "歌手: 张大爷 | 正在演唱: 《最亲爱的人》"
-        Box(
-            modifier = Modifier
-                .padding(16.dp)
-                .background(Color.Black.copy(alpha = 0.67f), shape = RoundedCornerShape(4.dp))
-                .padding(horizontal = 12.dp, vertical = 6.dp)
-        ) {
-            Text(
-                text = "歌手: ${userName.value} | 正在演唱: 《${songTitle.value}》",
-                color = Color.White,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
+        // Floating overlays removed to prevent overlaps and use structured Top Header Bar instead.
 
-        // 5. Top-Right Floating Overlay: Settings Gear Icon
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(16.dp)
-        ) {
-            IconButton(
-                onClick = { showSettingsDialog.value = true },
-                modifier = Modifier
-                    .size(36.dp)
-                    .background(Color.Black.copy(alpha = 0.67f), shape = CircleShape)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Settings,
-                    contentDescription = "设置",
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-        }
+
     }
     }
 
@@ -770,59 +1316,89 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    // Song input
-                    OutlinedTextField(
-                        value = songTitle.value,
-                        onValueChange = { songTitle.value = it },
-                        label = { Text("歌名") },
-                        leadingIcon = { Icon(Icons.Default.MusicNote, contentDescription = null) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                    // File Import options
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = { demoPickerLauncher.launch("video/mp4") },
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-                        ) {
-                            Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("导入本地范唱 (.mp4)", fontSize = 13.sp)
+                    // Built-in test songs list only
+                    val builtInSongs = remember {
+                        try {
+                            context.assets.list("test_streams")
+                                ?.mapNotNull { fileName ->
+                                    when {
+                                        fileName.endsWith("_v.mp4") -> fileName.substringBefore("_v.mp4")
+                                        fileName.endsWith("_v.mp3") -> fileName.substringBefore("_v.mp3")
+                                        fileName.endsWith("_i.mp3") -> fileName.substringBefore("_i.mp3")
+                                        fileName.endsWith("_a.mp3") -> fileName.substringBefore("_a.mp3")
+                                        fileName.endsWith("_m.mid") -> fileName.substringBefore("_m.mid")
+                                        else -> null
+                                    }
+                                }
+                                ?.distinct()
+                                ?.sorted()
+                                ?: emptyList()
+                        } catch (e: Exception) {
+                            emptyList()
                         }
+                    }
 
-                        Button(
-                            onClick = { backingPickerLauncher.launch("video/mp4") },
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-                        ) {
-                            Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("导入本地伴奏 (.mp4)", fontSize = 13.sp)
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                val demoOnline = Uri.parse("https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4")
-                                val backingOnline = Uri.parse("https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4")
-                                demoVideoUri.value = demoOnline
-                                backingVideoUri.value = backingOnline
-                                prefs.edit().putString("demo_video_uri", demoOnline.toString()).apply()
-                                prefs.edit().putString("backing_video_uri", backingOnline.toString()).apply()
-                                songTitle.value = "测试在线流"
-                                Toast.makeText(context, "已载入内置测试在线视频流", Toast.LENGTH_SHORT).show()
-                                showSongSelectorDialog.value = false
-                            },
+                    if (builtInSongs.isNotEmpty()) {
+                        Text(
+                            "选择内置测试歌曲：",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.fillMaxWidth()
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 180.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("加载内置测试在线流", fontSize = 13.sp)
+                            builtInSongs.forEach { song ->
+                                Card(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            songTitle.value = song
+                                            videoUri.value = Uri.parse("asset:///test_streams/${song}_v.mp4")
+                                            vocalAudioUri.value = Uri.parse("asset:///test_streams/${song}_v.mp3")
+                                            backingAudioUri.value = Uri.parse("asset:///test_streams/${song}_i.mp3")
+                                            practiceAudioUri.value = Uri.parse("asset:///test_streams/${song}_a.mp3")
+                                            
+                                            prefs.edit().apply {
+                                                 putString("song_title", song)
+                                                 putString("video_uri", videoUri.value.toString())
+                                                 putString("vocal_audio_uri", vocalAudioUri.value.toString())
+                                                 putString("backing_audio_uri", backingAudioUri.value.toString())
+                                                 putString("practice_audio_uri", practiceAudioUri.value.toString())
+                                            }.apply()
+                                            
+                                            Toast.makeText(context, "已载入内置歌曲: $song", Toast.LENGTH_SHORT).show()
+                                            showSongSelectorDialog.value = false
+                                        },
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant
+                                    )
+                                ) {
+                                    Text(
+                                        text = song,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
                         }
+                    } else {
+                        Text(
+                            "未检测到内置测试歌曲。请将对应音视频文件放入 assets/test_streams/ 目录下",
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)
+                        )
                     }
 
 
@@ -974,75 +1550,185 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
     if (showShareDialog.value) {
         Dialog(onDismissRequest = { showShareDialog.value = false }) {
             Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(24.dp),
+                color = Color(0xFF1C130E), // Warm dark brown background
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp),
-                shadowElevation = 8.dp
+                    .padding(8.dp),
+                border = androidx.compose.foundation.BorderStroke(1.5.dp, Color(0xFFFF9500).copy(alpha = 0.25f)),
+                shadowElevation = 16.dp
             ) {
                 Column(
-                    modifier = Modifier.padding(20.dp),
+                    modifier = Modifier.padding(18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Text(
-                        "歌唱干声录制完成",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF2E7D32)
-                    )
+                    val actual = liveScore.intValue
+                    val maxVal = maxScore.intValue.coerceAtLeast(1)
+                    val percentage = (actual.toFloat() / maxVal.toFloat() * 100f).coerceIn(0f, 100f)
 
-                    Icon(
-                        imageVector = Icons.Default.CheckCircle,
-                        contentDescription = null,
-                        tint = Color(0xFF4CAF50),
-                        modifier = Modifier.size(54.dp)
-                    )
+                    val (grade, gradeColor) = when {
+                        percentage >= 95f -> Pair("SSS", Color(0xFFFF9500)) // Golden orange
+                        percentage >= 90f -> Pair("SS", Color(0xFFFFCC00))  // Yellow gold
+                        percentage >= 80f -> Pair("S", Color(0xFFFF2D55))   // Coral/pinkish red
+                        percentage >= 70f -> Pair("A", Color(0xFFFFB300))   // A is golden in WeSing
+                        percentage >= 60f -> Pair("B", Color(0xFF007AFF))   // Blue
+                        else -> Pair("C", Color(0xFF8E8E93))                // Gray
+                    }
 
-                    Text(
-                        text = "恭喜您唱完！您的纯人声干声已成功保存到手机本地存储：",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        textAlign = TextAlign.Center
-                    )
+                    // 1. Grade Title & Score Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        // Grade text slanted (Italic) just like the screenshot
+                        Text(
+                            text = grade,
+                            color = Color(0xFFFFCC00),
+                            fontSize = 72.sp,
+                            fontWeight = FontWeight.Black,
+                            fontStyle = androidx.compose.ui.text.font.FontStyle.Italic
+                        )
 
-                    // Safe local path box
-                    Column(
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "🎵 ${songTitle.value}",
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(16.dp)
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("获得总分", color = Color(0xFFD7CCC8), fontSize = 11.sp)
+                                    Text("$actual", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Black)
+                                }
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("歌唱精准度", color = Color(0xFFD7CCC8), fontSize = 11.sp)
+                                    Text("${String.format(java.util.Locale.US, "%.1f", percentage)}%", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Black)
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Banner
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(
-                                MaterialTheme.colorScheme.surfaceVariant,
-                                shape = RoundedCornerShape(8.dp)
-                            )
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .background(Color(0xFFFFECB3), shape = RoundedCornerShape(16.dp))
+                            .padding(vertical = 6.dp, horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "保存文件名：",
+                            text = "公开发布将登上 全民好声音·单曲榜 全球 TOP1",
+                            color = Color(0xFFE65100),
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = lastSavedFileName.value,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "保存路径：",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = lastSavedFilePath.value,
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            textAlign = TextAlign.Center
                         )
                     }
+
+                    // 3. Pentagon Radar Chart
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF2A1C12), shape = RoundedCornerShape(16.dp))
+                            .padding(top = 12.dp, bottom = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        // 照顾用户感受的鼓励性多维评分算法 (Encouraging multi-dimensional evaluation to protect user motivation)
+                        val pitchScore = (percentage * 0.8f + 20f).coerceIn(60f, 100f).toInt()
+                        val rhythmScore = (percentage * 0.7f + 30f).coerceIn(65f, 100f).toInt()
+                        val skillScore = (percentage * 0.6f + 40f).coerceIn(70f, 100f).toInt()
+                        val breathScore = (percentage * 0.5f + 48f).coerceIn(72f, 100f).toInt()
+                        val emotionScore = (percentage * 0.5f + 50f).coerceIn(75f, 100f).toInt()
+
+                        Box(
+                            modifier = Modifier.size(240.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            RadarChart(
+                                pitch = pitchScore,
+                                rhythm = rhythmScore,
+                                skill = skillScore,
+                                breath = breathScore,
+                                emotion = emotionScore,
+                                overallScore = percentage,
+                                modifier = Modifier.size(160.dp)
+                            )
+
+                            // Overall rating overlay
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .background(Color(0xFF1A1009).copy(alpha = 0.85f), shape = RoundedCornerShape(10.dp))
+                                    .border(width = 1.dp, color = Color(0xFFFF9500).copy(alpha = 0.5f), shape = RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = String.format(java.util.Locale.US, "%.2f", percentage),
+                                    color = Color(0xFFFFCC00),
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Black
+                                )
+                            }
+
+                            // 5 Dimension Labels
+                            // Top: 音准
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.align(Alignment.TopCenter)
+                            ) {
+                                Text("音准", color = Color(0xFFD7CCC8), fontSize = 10.sp)
+                                Text("$pitchScore", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            // Top-Right: 节奏
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.align(Alignment.TopEnd).padding(top = 40.dp, end = 4.dp)
+                            ) {
+                                Text("节奏", color = Color(0xFFD7CCC8), fontSize = 10.sp)
+                                Text("$rhythmScore", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            // Bottom-Right: 技巧
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.align(Alignment.BottomEnd).padding(bottom = 20.dp, end = 8.dp)
+                            ) {
+                                Text("技巧", color = Color(0xFFD7CCC8), fontSize = 10.sp)
+                                Text("$skillScore", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            // Bottom-Left: 气息
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.align(Alignment.BottomStart).padding(bottom = 20.dp, start = 8.dp)
+                            ) {
+                                Text("气息", color = Color(0xFFD7CCC8), fontSize = 10.sp)
+                                Text("$breathScore", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            // Top-Left: 情感
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.align(Alignment.TopStart).padding(top = 40.dp, start = 4.dp)
+                            ) {
+                                Text("情感", color = Color(0xFFD7CCC8), fontSize = 10.sp)
+                                Text("$emotionScore", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+
                     var isPreviewPlaying by remember { mutableStateOf(false) }
                     val previewPlayer = remember { mutableStateOf<MediaPlayer?>(null) }
                     val previewPosition = remember { mutableLongStateOf(0L) }
@@ -1105,7 +1791,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
@@ -1138,16 +1824,29 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                                     }
                                 }
                             },
-                            modifier = Modifier.weight(1.5f),
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp),
+                            shape = RoundedCornerShape(21.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.3f)),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color.Transparent,
+                                contentColor = Color.White
+                            )
                         ) {
                             Icon(
                                 imageVector = if (isPreviewPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp)
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(if (isPreviewPlaying) "暂停试听" else "播放试听", fontSize = 12.sp)
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = if (isPreviewPlaying) "暂停试听" else "播放试听",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
                         }
 
                         Button(
@@ -1175,7 +1874,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                                             putExtra(Intent.EXTRA_STREAM, uri)
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         }
-                                        context.startActivity(Intent.createChooser(shareIntent, "发送干声文件给老师"))
+                                        context.startActivity(Intent.createChooser(shareIntent, "发送音频文件"))
                                     } catch (e: Exception) {
                                         Toast.makeText(context, "分享失败: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
                                     }
@@ -1183,25 +1882,50 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                                     Toast.makeText(context, "文件不存在", Toast.LENGTH_SHORT).show()
                                 }
                             },
-                            modifier = Modifier.weight(2f),
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp),
+                            shape = RoundedCornerShape(21.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFFF3C55),
+                                contentColor = Color.White
+                            )
                         ) {
                             Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("分享给老师 (微信/QQ)", fontSize = 12.sp)
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = "分享文件",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
                         }
-                    }
 
-                    TextButton(
-                        onClick = {
-                            previewPlayer.value?.release()
-                            previewPlayer.value = null
-                            isPreviewPlaying = false
-                            showShareDialog.value = false
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("关闭窗口", color = MaterialTheme.colorScheme.outline)
+                        Button(
+                            onClick = {
+                                previewPlayer.value?.release()
+                                previewPlayer.value = null
+                                isPreviewPlaying = false
+                                showShareDialog.value = false
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp),
+                            shape = RoundedCornerShape(21.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color.White.copy(alpha = 0.15f),
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Text(
+                                text = "我知道了",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
                     }
 
                     // Release preview player on Dialog exit
@@ -1215,11 +1939,44 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
         }
     }
 
+    if (isProcessingAudio.value) {
+        Dialog(onDismissRequest = {}) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFF1C1C1E),
+                modifier = Modifier
+                    .width(240.dp)
+                    .padding(16.dp),
+                shadowElevation = 8.dp
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = Color(0xFFFF4D4D),
+                        modifier = Modifier.size(48.dp)
+                    )
+                    Text(
+                        text = "正在保存并处理音频...",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+    }
+
     }
 
 // Background AudioRecorder instance references to handle background state safely
 private var activeAudioRecord: AudioRecord? = null
 private var activeRecordJob: Job? = null
+private var activeAec: android.media.audiofx.AcousticEchoCanceler? = null
+private var activeNs: android.media.audiofx.NoiseSuppressor? = null
 
 /**
  * Starts audio recording on a background Dispatcher.IO thread.
@@ -1228,7 +1985,11 @@ private fun startAudioRecording(
     context: Context,
     tempFile: File,
     isRecordingState: MutableState<Boolean>,
-    currentAmplitude: MutableState<Float>
+    isRecordingPausedState: androidx.compose.runtime.State<Boolean>,
+    currentAmplitude: MutableState<Float>,
+    getCurrentPosition: () -> Long,
+    scoreEngine: com.example.kore.midi.MidiScoreEngine?,
+    onScoreUpdated: (com.example.kore.midi.ScoreResult, Float) -> Unit
 ) {
     val prefs = context.getSharedPreferences("kore_prefs", Context.MODE_PRIVATE)
     val sampleRate = prefs.getInt("audio_sample_rate", 44100)
@@ -1258,6 +2019,22 @@ private fun startAudioRecording(
         activeAudioRecord = recordInstance
         recordInstance.startRecording()
 
+        // Enable Acoustic Echo Canceler and Noise Suppressor
+        try {
+            if (android.media.audiofx.AcousticEchoCanceler.isAvailable()) {
+                activeAec = android.media.audiofx.AcousticEchoCanceler.create(recordInstance.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
+            if (android.media.audiofx.NoiseSuppressor.isAvailable()) {
+                activeNs = android.media.audiofx.NoiseSuppressor.create(recordInstance.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+
         activeRecordJob = CoroutineScope(Dispatchers.IO).launch {
             val buffer = ByteArray(bufferSize)
             try {
@@ -1265,21 +2042,52 @@ private fun startAudioRecording(
                     while (isRecordingState.value) {
                         val readBytes = recordInstance.read(buffer, 0, buffer.size)
                         if (readBytes > 0) {
-                            fos.write(buffer, 0, readBytes)
+                            if (!isRecordingPausedState.value) {
+                                fos.write(buffer, 0, readBytes)
 
-                            // Real-time amplitude calculation for visual animations (16-bit PCM Mono)
-                            var maxAmp = 0
-                            for (i in 0 until readBytes step 2) {
-                                if (i + 1 < readBytes) {
-                                    val sample = (buffer[i + 1].toInt() shl 8) or (buffer[i].toInt() and 0xff)
-                                    val absSample = kotlin.math.abs(sample)
-                                    if (absSample > maxAmp) {
-                                        maxAmp = absSample
+                                // Real-time amplitude calculation for visual animations (16-bit PCM Mono)
+                                var maxAmp = 0
+                                val floatSamples = FloatArray(readBytes / 2)
+                                for (i in 0 until readBytes step 2) {
+                                    if (i + 1 < readBytes) {
+                                        val sample = (buffer[i + 1].toInt() shl 8) or (buffer[i].toInt() and 0xff)
+                                        val absSample = kotlin.math.abs(sample)
+                                        if (absSample > maxAmp) {
+                                            maxAmp = absSample
+                                        }
+                                        floatSamples[i / 2] = sample.toFloat() / 32768.0f
                                     }
                                 }
+                                // Smoothly assign max amplitude
+                                val ampNormalized = maxAmp.toFloat() / 32768.0f
+                                currentAmplitude.value = ampNormalized.coerceIn(0f, 1f)
+
+                                // Lower threshold: from 0.02f to 0.004f, ensuring extremely fast onset response
+                                val userHz = if (ampNormalized < 0.004f) {
+                                    -1f
+                                } else {
+                                    com.example.kore.midi.YinPitchDetector.detect(floatSamples, sampleRate)
+                                }
+
+                                // Direct float pitch calculation, independent of standard MIDI note ranges
+                                val userPitchFloatVal = if (userHz > 0f) {
+                                    (12.0 * Math.log(userHz.toDouble() / 440.0) / Math.log(2.0) + 69.0).toFloat()
+                                } else {
+                                    -1f
+                                }
+                                
+                                if (scoreEngine != null) {
+                                    CoroutineScope(Dispatchers.Main).launch {
+                                        if (isRecordingState.value && !isRecordingPausedState.value) {
+                                            val currentPos = getCurrentPosition()
+                                            val result = scoreEngine.evaluatePitchRealTime(currentPos, userHz)
+                                            onScoreUpdated(result, userPitchFloatVal)
+                                        }
+                                    }
+                                }
+                            } else {
+                                currentAmplitude.value = 0f
                             }
-                            // Smoothly assign max amplitude
-                            currentAmplitude.value = (maxAmp.toFloat() / Short.MAX_VALUE.toFloat()).coerceIn(0f, 1f)
                         } else if (readBytes < 0) {
                             break
                         }
@@ -1306,13 +2114,23 @@ private fun stopRecordingAndSave(
     user: String,
     latency: Int,
     currentAmplitude: MutableState<Float>,
-    onSaveComplete: (File, String) -> Unit
+    onSaveComplete: (File, String) -> Unit,
+    onSaveError: () -> Unit = {}
 ) {
     // Release recorder
     try {
         activeAudioRecord?.stop()
         activeAudioRecord?.release()
         activeAudioRecord = null
+    } catch (e: Exception) {
+        e.printStackTrace()
+    }
+    // Release AEC / NS
+    try {
+        activeAec?.release()
+        activeAec = null
+        activeNs?.release()
+        activeNs = null
     } catch (e: Exception) {
         e.printStackTrace()
     }
@@ -1327,7 +2145,7 @@ private fun stopRecordingAndSave(
     val audioFormat = prefs.getString("audio_format", "M4A") ?: "M4A"
     val audioBitrate = prefs.getInt("audio_bitrate", 256000)
 
-    val songNameClean = sanitizeFileName(song.ifEmpty { "最亲爱的人" })
+    val songNameClean = sanitizeFileName(song.ifEmpty { "那声再见从未走远" })
     val userNameClean = sanitizeFileName(user.ifEmpty { "张大爷" })
     val sdf = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault())
     val dateStr = sdf.format(Date())
@@ -1372,6 +2190,7 @@ private fun stopRecordingAndSave(
             e.printStackTrace()
             withContext(Dispatchers.Main) {
                 Toast.makeText(context, "音频处理失败: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+                onSaveError()
             }
         }
     }
@@ -1392,9 +2211,9 @@ private fun encodePcmToFormat(
     if (audioFormat == "WAV") {
         val rawDataLength = tempRawFile.length()
         val remainingDataLength = (rawDataLength - alignedSkipBytes).coerceAtLeast(0L)
-        outFile.outputStream().use { out ->
+        java.io.BufferedOutputStream(outFile.outputStream()).use { out ->
             writeWavHeader(out, 1, sampleRate, 16, remainingDataLength)
-            tempRawFile.inputStream().use { input ->
+            java.io.BufferedInputStream(tempRawFile.inputStream()).use { input ->
                 if (alignedSkipBytes > 0) {
                     input.skip(alignedSkipBytes.toLong())
                 }
@@ -1458,9 +2277,9 @@ private fun encodePcmToFormat(
         }
         val rawDataLength = tempRawFile.length()
         val remainingDataLength = (rawDataLength - alignedSkipBytes).coerceAtLeast(0L)
-        outFile.outputStream().use { out ->
+        java.io.BufferedOutputStream(outFile.outputStream()).use { out ->
             writeWavHeader(out, 1, sampleRate, 16, remainingDataLength)
-            tempRawFile.inputStream().use { input ->
+            java.io.BufferedInputStream(tempRawFile.inputStream()).use { input ->
                 if (alignedSkipBytes > 0) {
                     input.skip(alignedSkipBytes.toLong())
                 }
@@ -1481,11 +2300,11 @@ private fun encodePcmToFormat(
             e.printStackTrace()
         }
     } else {
-        outStream = outFile.outputStream()
+        outStream = java.io.BufferedOutputStream(outFile.outputStream())
     }
 
     val bufferInfo = MediaCodec.BufferInfo()
-    val pcmInput = tempRawFile.inputStream()
+    val pcmInput = java.io.BufferedInputStream(tempRawFile.inputStream())
     if (alignedSkipBytes > 0) {
         pcmInput.skip(alignedSkipBytes.toLong())
     }
@@ -1496,8 +2315,10 @@ private fun encodePcmToFormat(
 
     try {
         while (!isEncoderEof) {
+            var madeProgress = false
+
             if (!isPcmEof) {
-                val inputIndex = codec.dequeueInputBuffer(10000)
+                val inputIndex = codec.dequeueInputBuffer(0)
                 if (inputIndex >= 0) {
                     val codecBuffer = codec.getInputBuffer(inputIndex)
                     if (codecBuffer != null) {
@@ -1515,11 +2336,12 @@ private fun encodePcmToFormat(
                                 inputIndex, 0, bytesRead, 0L, 0
                             )
                         }
+                        madeProgress = true
                     }
                 }
             }
 
-            val outputIndex = codec.dequeueOutputBuffer(bufferInfo, 10000)
+            val outputIndex = codec.dequeueOutputBuffer(bufferInfo, 0)
             if (outputIndex >= 0) {
                 val outBuffer = codec.getOutputBuffer(outputIndex)
                 if (outBuffer != null) {
@@ -1552,12 +2374,22 @@ private fun encodePcmToFormat(
                 if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                     isEncoderEof = true
                 }
+                madeProgress = true
             } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 if (useMuxer) {
                     val newFormat = codec.outputFormat
                     trackIndex = muxer!!.addTrack(newFormat)
                     muxer.start()
                     muxerStarted = true
+                }
+                madeProgress = true
+            }
+
+            if (!madeProgress) {
+                try {
+                    Thread.sleep(1)
+                } catch (e: InterruptedException) {
+                    // Ignore
                 }
             }
         }
@@ -1711,7 +2543,7 @@ private fun formatTime(ms: Long): String {
     val totalSeconds = (ms / 1000).toInt()
     val minutes = totalSeconds / 60
     val seconds = totalSeconds % 60
-    return String.format(Locale.getDefault(), "%02d:%02d", minutes, seconds)
+    return String.format(java.util.Locale.US, "%02d:%02d", minutes, seconds)
 }
 
 /**
@@ -1769,16 +2601,12 @@ private fun estimateAudioLatency(context: Context): Int {
 fun SettingsScreen(
     context: Context,
     prefs: android.content.SharedPreferences,
-    songTitle: MutableState<String>,
-    demoVideoUri: MutableState<Uri?>,
-    backingVideoUri: MutableState<Uri?>,
-    demoPickerLauncher: androidx.activity.result.ActivityResultLauncher<String>,
-    backingPickerLauncher: androidx.activity.result.ActivityResultLauncher<String>,
     showCalibrationDialog: MutableState<Boolean>,
     isCalibrating: MutableState<Boolean>,
     calibrationResult: MutableState<Int?>,
     calibrationError: MutableState<String?>,
     coroutineScope: CoroutineScope,
+    debugPitchMode: MutableState<Boolean>,
     modifier: Modifier = Modifier,
     onBack: () -> Unit,
     onNavigateToWorks: () -> Unit
@@ -1907,8 +2735,12 @@ fun SettingsScreen(
                     }
 
                     val activeRouteLabel = AudioCalibrator.getActiveRouteLabel(context)
-                    val customLatency = AudioCalibrator.getCalibratedLatency(context)
-                    val currentEstimate = estimateAudioLatency(context)
+                    var customLatency by remember(calibrationResult.value) {
+                        mutableStateOf(AudioCalibrator.getCalibratedLatency(context))
+                    }
+                    var currentEstimate by remember(calibrationResult.value) {
+                        mutableStateOf(estimateAudioLatency(context))
+                    }
 
                     Text(
                         text = "当前通道：$activeRouteLabel\n当前延迟：${currentEstimate}毫秒" + 
@@ -1953,6 +2785,8 @@ fun SettingsScreen(
                             OutlinedButton(
                                 onClick = {
                                     AudioCalibrator.clearCalibratedLatency(context)
+                                    customLatency = -1
+                                    currentEstimate = estimateAudioLatency(context)
                                     Toast.makeText(context, "已恢复系统默认延迟估算", Toast.LENGTH_SHORT).show()
                                 },
                                 modifier = Modifier.weight(1f),
@@ -1970,62 +2804,6 @@ fun SettingsScreen(
                         color = Color.Gray,
                         lineHeight = 15.sp
                     )
-                }
-            }
-
-            // Section 2: 伴奏与资源导入
-            Text(
-                text = "伴奏与资源导入",
-                color = Color(0xFF8E8E93),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold
-            )
-
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E)),
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Button(
-                        onClick = { demoPickerLauncher.launch("video/mp4") },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2C2C2E))
-                    ) {
-                        Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("导入本地范唱 (.mp4)", fontSize = 13.sp, color = Color.White)
-                    }
-
-                    Button(
-                        onClick = { backingPickerLauncher.launch("video/mp4") },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2C2C2E))
-                    ) {
-                        Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("导入本地伴奏 (.mp4)", fontSize = 13.sp, color = Color.White)
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            val demoOnline = Uri.parse("https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4")
-                            val backingOnline = Uri.parse("https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4")
-                            demoVideoUri.value = demoOnline
-                            backingVideoUri.value = backingOnline
-                            prefs.edit().putString("demo_video_uri", demoOnline.toString()).apply()
-                            prefs.edit().putString("backing_video_uri", backingOnline.toString()).apply()
-                            songTitle.value = "测试在线流"
-                            Toast.makeText(context, "已载入内置测试在线视频流", Toast.LENGTH_SHORT).show()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
-                    ) {
-                        Text("加载内置测试在线流", fontSize = 13.sp)
-                    }
                 }
             }
 
@@ -2205,6 +2983,27 @@ fun SettingsScreen(
                                 disabledActiveTrackColor = Color.DarkGray
                             )
                         )
+
+                        HorizontalDivider(color = Color(0xFF2C2C2E))
+
+                        // 5. 调试校对模式
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("调试校对模式", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text("实时显示当前音符和用户音高的数字及频率", color = Color.Gray, fontSize = 11.sp)
+                            }
+                            Switch(
+                                checked = debugPitchMode.value,
+                                onCheckedChange = { isChecked ->
+                                    debugPitchMode.value = isChecked
+                                    prefs.edit().putBoolean("debug_pitch_mode", isChecked).apply()
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -2708,3 +3507,420 @@ fun WorksManagementScreen(
         }
     }
 }
+
+/**
+ * 针对测试曲目生成标准的 MIDI 时间轴音符列表
+ */
+private fun generateStandardMidiTimeline(songTitle: String): List<com.example.kore.midi.StandardMidiNote> {
+    val rawNotes = mutableListOf<com.example.kore.midi.RawMidiData>()
+    if (songTitle == "那声再见从未走远") {
+        // 那声再见从未走远 是一首 129 BPM 的歌曲
+        // 构造一条从 tick 1920 (约 4.5 秒) 开始的主旋律轨道
+        val pitches = listOf(
+            60, 62, 64, 60, // C, D, E, C
+            60, 62, 64, 60, // C, D, E, C
+            64, 65, 67,     // E, F, G
+            64, 65, 67,     // E, F, G
+            67, 69, 67, 65, 64, 60, // G, A, G, F, E, C
+            67, 69, 67, 65, 64, 60, // G, A, G, F, E, C
+            60, 55, 60,     // C, G3, C
+            60, 55, 60      // C, G3, C
+        )
+        
+        var currentTick = 1920L // 从 4.46 秒左右开始
+        var pitchIndex = 0
+        while (currentTick < 180000L) {
+            val pitch = pitches[pitchIndex % pitches.size]
+            val durationTick = if (pitchIndex % 4 == 3) 960L else 480L // 混合使用四分与二分音符
+            rawNotes.add(com.example.kore.midi.RawMidiData(currentTick, durationTick, pitch))
+            currentTick += durationTick + 240L // 留一点短暂音符空隙
+            pitchIndex++
+        }
+    } else {
+        // 其他歌曲默认生成 C4 (60) 音高做简易比对
+        var currentTick = 960L
+        while (currentTick < 180000L) {
+            rawNotes.add(com.example.kore.midi.RawMidiData(currentTick, 480L, 60))
+            currentTick += 960L
+        }
+    }
+    return com.example.kore.midi.MidiTimeConverter.convertTicksToMs(rawNotes, bpm = 129, ppq = 480)
+}
+
+/**
+ * 将 MIDI 音标编号转换为唱名，如 60 -> C4
+ */
+private fun midiNoteToName(midi: Int): String {
+    if (midi <= 0) return "-"
+    val noteNames = listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+    val octave = (midi / 12) - 1
+    val noteIndex = midi % 12
+    return "${noteNames[noteIndex]}$octave"
+}
+
+/**
+ * 优先从 assets 中加载物理 MIDI 并通过二进制解析器读取，如果不存在则退化为模拟数据
+ */
+private fun loadMidiTimeline(context: Context, songTitle: String): List<com.example.kore.midi.StandardMidiNote> {
+    val bpm = 129
+    try {
+        val fileName = "${songTitle}_m.mid"
+        val assetsList = context.assets.list("test_streams") ?: emptyArray()
+        if (assetsList.contains(fileName)) {
+            val inputStream = context.assets.open("test_streams/$fileName")
+            val (ppq, rawNotes) = com.example.kore.midi.MidiFileParser.parseMidi(inputStream)
+            if (rawNotes.isNotEmpty()) {
+                android.util.Log.d("KoreMidi", "成功解析 MIDI 音符: $fileName, 共 ${rawNotes.size} 个音符")
+                return com.example.kore.midi.MidiTimeConverter.convertTicksToMs(rawNotes, bpm, ppq)
+            } else {
+                android.util.Log.e("KoreMidi", "MIDI 文件内容为空: $fileName")
+            }
+        } else {
+            android.util.Log.e("KoreMidi", "未找到对应的 MIDI 资产文件: $fileName")
+        }
+    } catch (e: Exception) {
+        android.util.Log.e("KoreMidi", "加载 MIDI 异常", e)
+    }
+    return emptyList()
+}
+
+/**
+ * 音游化、全民K歌风格的横向滚动音谱比对组件
+ */
+@Composable
+fun ScrollingPitchTimeline(
+    currentPositionMs: Long,
+    latencyMs: Int,
+    midiTimeline: List<com.example.kore.midi.StandardMidiNote>,
+    userPitch: Float, // 用户实时音高（带小数点的MIDI编号），若无发声则为 -1f
+    pitchDeviation: Float,
+    liveScore: Int,
+    maxScore: Int, // 传入当前歌曲的总满分
+    liveRating: com.example.kore.midi.ScoreState?,
+    modifier: Modifier = Modifier
+) {
+    val isSinging = userPitch > 0f
+
+    // 找到当前时间对应的标准音符（如果有），对用户的发声音高进行八度折叠
+    // 使得视觉指示球在唱高/低八度时能够与乐谱音符条完美对齐
+    val tCorrectedForBall = currentPositionMs - latencyMs
+    val currentNote = remember(tCorrectedForBall, midiTimeline) {
+        midiTimeline.find { tCorrectedForBall in it.startTimeMs..it.endTimeMs }
+    }
+
+    val adjustedUserPitch = if (isSinging && currentNote != null) {
+        val diff = userPitch - currentNote.pitch
+        val closestDiff = listOf(diff, diff - 12f, diff + 12f).minByOrNull { kotlin.math.abs(it) } ?: diff
+        currentNote.pitch + closestDiff
+    } else {
+        userPitch
+    }
+
+    // 记住上一次有效的发声音高，静音时不重置回 65f 中间线
+    var lastActiveUserPitch by remember { mutableFloatStateOf(65f) }
+    if (isSinging) {
+        lastActiveUserPitch = adjustedUserPitch
+    }
+
+    // 阻尼平滑音高指示小球的纵向动画
+    val smoothUserPitch by animateFloatAsState(
+        targetValue = lastActiveUserPitch,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioLowBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "user_pitch_ball"
+    )
+
+    // 音高指示小球的渐显/渐隐
+    val ballAlpha by animateFloatAsState(
+        targetValue = if (isSinging) 1f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "ball_alpha"
+    )
+
+    Box(
+        modifier = modifier
+            .border(width = 1.dp, color = Color.White.copy(alpha = 0.08f))
+            .padding(vertical = 4.dp)
+    ) {
+        androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+            val width = size.width
+            val height = size.height
+
+            // 音高范围 (D3 - G5)
+            val minPitch = 50f
+            val maxPitch = 80f
+            val pitchRange = maxPitch - minPitch
+
+            fun pitchToY(p: Float): Float {
+                val fraction = (p - minPitch) / pitchRange
+                // 保留上下内边距
+                return height - (fraction.coerceIn(0f, 1f) * (height - 24f) + 12f)
+            }
+
+            // 1. 绘制音高横向参考线 (G3, C4, G4, C5)
+            val refPitches = listOf(55f, 60f, 67f, 72f)
+            refPitches.forEach { p ->
+                val y = pitchToY(p)
+                drawLine(
+                    color = Color.White.copy(alpha = 0.05f),
+                    start = androidx.compose.ui.geometry.Offset(0f, y),
+                    end = androidx.compose.ui.geometry.Offset(width, y),
+                    strokeWidth = 1.dp.toPx()
+                )
+            }
+
+            // 2. 绘制左侧垂直“当前唱针线”（位于 20% 宽度处）
+            val lineX = width * 0.2f
+            drawLine(
+                color = Color(0xFF6200EE).copy(alpha = 0.6f),
+                start = androidx.compose.ui.geometry.Offset(lineX, 0f),
+                end = androidx.compose.ui.geometry.Offset(lineX, height),
+                strokeWidth = 2.dp.toPx()
+            )
+
+            // 唱针后方发光带
+            drawRect(
+                color = Color.White.copy(alpha = 0.02f),
+                topLeft = androidx.compose.ui.geometry.Offset(lineX - 10f, 0f),
+                size = androidx.compose.ui.geometry.Size(20f, height)
+            )
+
+            // 3. 绘制从右往左平移的音符条
+            val tCorrected = currentPositionMs - latencyMs
+            val pixelsPerMs = width / 3000f // 整个画布代表 3 秒的跨度
+
+            midiTimeline.forEach { note ->
+                val xStart = lineX + (note.startTimeMs - tCorrected) * pixelsPerMs
+                val xEnd = lineX + (note.endTimeMs - tCorrected) * pixelsPerMs
+                val noteWidth = xEnd - xStart
+
+                if (xStart + noteWidth >= 0f && xStart <= width) {
+                    val y = pitchToY(note.pitch.toFloat())
+                    val barHeight = 8.dp.toPx()
+
+                    // 判断该音符是否当前撞线，且用户音高唱准了（支持高/低八度，以及高低八度下的 +/-50音分/90音分判定）
+                    val isCrossing = tCorrected in note.startTimeMs..note.endTimeMs
+                    
+                    val isHit: Boolean
+                    val isPerfect: Boolean
+                    if (isCrossing && isSinging) {
+                        val diff = userPitch - note.pitch
+                        val closestDiff = listOf(diff, diff - 12f, diff + 12f).minByOrNull { kotlin.math.abs(it) } ?: diff
+                        val absDiff = kotlin.math.abs(closestDiff)
+                        isHit = absDiff <= 0.9f
+                        isPerfect = absDiff <= 0.5f
+                    } else {
+                        isHit = false
+                        isPerfect = false
+                    }
+
+                    val barColor = if (isHit) {
+                        // 唱准时高亮（Perfect为橙红，Good为金色）
+                        if (isPerfect) Color(0xFFFF9500) else Color(0xFFFFCC00)
+                    } else {
+                        // 未唱/未来音符默认灰蓝色
+                        Color(0xFF5A5F69).copy(alpha = 0.6f)
+                    }
+
+                    drawRoundRect(
+                        color = barColor,
+                        topLeft = androidx.compose.ui.geometry.Offset(xStart, y - barHeight / 2),
+                        size = androidx.compose.ui.geometry.Size(noteWidth.coerceAtLeast(10f), barHeight),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(barHeight / 2, barHeight / 2)
+                    )
+                }
+            }
+
+            // 4. 绘制唱针上的跟随发声音高浮动指示球
+            if (ballAlpha > 0f) {
+                val ballY = pitchToY(smoothUserPitch)
+                val ballRadius = 6.dp.toPx()
+
+                // 判断是否唱准（支持高/低八度音高判定）
+                val matchingNote = midiTimeline.find { tCorrected in it.startTimeMs..it.endTimeMs }
+                val isMatching = matchingNote != null && let {
+                    val diff = userPitch - matchingNote.pitch
+                    val closestDiff = listOf(diff, diff - 12f, diff + 12f).minByOrNull { kotlin.math.abs(it) } ?: diff
+                    kotlin.math.abs(closestDiff) <= 0.9f
+                }
+
+                val glowColor = if (isMatching) {
+                    Color(0xFF34C759).copy(alpha = 0.4f * ballAlpha) // 唱准发绿光
+                } else {
+                    Color.White.copy(alpha = 0.2f * ballAlpha)
+                }
+
+                drawCircle(
+                    color = glowColor,
+                    radius = ballRadius * 2.2f,
+                    center = androidx.compose.ui.geometry.Offset(lineX, ballY)
+                )
+
+                drawCircle(
+                    color = Color.White.copy(alpha = ballAlpha),
+                    radius = ballRadius,
+                    center = androidx.compose.ui.geometry.Offset(lineX, ballY)
+                )
+
+                drawCircle(
+                    color = if (isMatching) Color(0xFF34C759) else Color(0xFFFFCC00),
+                    radius = ballRadius * 0.5f,
+                    center = androidx.compose.ui.geometry.Offset(lineX, ballY)
+                )
+            }
+        }
+
+        // 右上角浮动的轻量级分数 & 完美度提示板
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp)
+                .background(Color.Black.copy(alpha = 0.6f), shape = RoundedCornerShape(8.dp))
+                .border(width = 1.dp, color = Color.White.copy(alpha = 0.1f), shape = RoundedCornerShape(8.dp))
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "评分: $liveScore",
+                color = Color(0xFFFFCC00),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+            if (liveRating != null) {
+                val ratingText = when (liveRating) {
+                    com.example.kore.midi.ScoreState.PERFECT -> "PERFECT"
+                    com.example.kore.midi.ScoreState.GOOD -> "GOOD"
+                    com.example.kore.midi.ScoreState.MISS -> "MISS"
+                }
+                val ratingColor = when (liveRating) {
+                    com.example.kore.midi.ScoreState.PERFECT -> Color(0xFFFF9500)
+                    com.example.kore.midi.ScoreState.GOOD -> Color(0xFF34C759)
+                    com.example.kore.midi.ScoreState.MISS -> Color(0xFFFF3B30)
+                }
+                Text(
+                    text = ratingText,
+                    color = ratingColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Black
+                )
+            }
+        }
+    }
+}
+
+private fun midiToNoteName(midi: Int): String {
+    if (midi <= 0) return "无"
+    val notes = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+    val octave = (midi / 12) - 1
+    val noteIndex = midi % 12
+    return "${notes[noteIndex]}$octave"
+}
+
+@Composable
+fun RadarChart(
+    pitch: Int,
+    rhythm: Int,
+    skill: Int,
+    breath: Int,
+    emotion: Int,
+    overallScore: Float,
+    modifier: Modifier = Modifier
+) {
+    androidx.compose.foundation.Canvas(modifier = modifier) {
+        val centerX = size.width / 2f
+        val centerY = size.height / 2f
+        val maxRadius = size.width.coerceAtMost(size.height) / 2.3f
+
+        val angles = DoubleArray(5) { i ->
+            i * 2 * Math.PI / 5.0 - Math.PI / 2.0
+        }
+
+        // 1. Draw background concentric pentagons
+        val steps = 4
+        for (step in 1..steps) {
+            val r = maxRadius * (step.toFloat() / steps)
+            val path = androidx.compose.ui.graphics.Path()
+            for (i in 0 until 5) {
+                val x = centerX + r * Math.cos(angles[i]).toFloat()
+                val y = centerY + r * Math.sin(angles[i]).toFloat()
+                if (i == 0) {
+                    path.moveTo(x, y)
+                } else {
+                    path.lineTo(x, y)
+                }
+            }
+            path.close()
+            drawPath(
+                path = path,
+                color = Color.White.copy(alpha = 0.08f),
+                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx())
+            )
+        }
+
+        // 2. Draw axis lines from center to vertices
+        for (i in 0 until 5) {
+            val x = centerX + maxRadius * Math.cos(angles[i]).toFloat()
+            val y = centerY + maxRadius * Math.sin(angles[i]).toFloat()
+            drawLine(
+                color = Color.White.copy(alpha = 0.08f),
+                start = androidx.compose.ui.geometry.Offset(centerX, centerY),
+                end = androidx.compose.ui.geometry.Offset(x, y),
+                strokeWidth = 1.dp.toPx()
+            )
+        }
+
+        // 3. Draw user data polygon
+        val values = floatArrayOf(
+            pitch / 100f,
+            rhythm / 100f,
+            skill / 100f,
+            breath / 100f,
+            emotion / 100f
+        )
+        val dataPath = androidx.compose.ui.graphics.Path()
+        val points = mutableListOf<androidx.compose.ui.geometry.Offset>()
+        for (i in 0 until 5) {
+            val r = maxRadius * values[i]
+            val x = centerX + r * Math.cos(angles[i]).toFloat()
+            val y = centerY + r * Math.sin(angles[i]).toFloat()
+            points.add(androidx.compose.ui.geometry.Offset(x, y))
+            if (i == 0) {
+                dataPath.moveTo(x, y)
+            } else {
+                dataPath.lineTo(x, y)
+            }
+        }
+        dataPath.close()
+
+        // Fill user data with gold semi-transparent gradient
+        drawPath(
+            path = dataPath,
+            color = Color(0xFFFF9500).copy(alpha = 0.35f)
+        )
+        // Stroke user data with thick gold line
+        drawPath(
+            path = dataPath,
+            color = Color(0xFFFF9500),
+            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.dp.toPx())
+        )
+
+        // Draw points
+        points.forEach { pt ->
+            drawCircle(
+                color = Color.White,
+                radius = 3.dp.toPx(),
+                center = pt
+            )
+            drawCircle(
+                color = Color(0xFFFF9500),
+                radius = 1.5.dp.toPx(),
+                center = pt
+            )
+        }
+    }
+}
+
+
