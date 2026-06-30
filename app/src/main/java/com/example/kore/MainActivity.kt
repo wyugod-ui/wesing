@@ -1178,7 +1178,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(1.5f)
                             .padding(horizontal = 4.dp)
                     ) {
                         Box(
@@ -1232,7 +1232,8 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                             color = Color(0xFFFF3C55),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            maxLines = 1
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
 
