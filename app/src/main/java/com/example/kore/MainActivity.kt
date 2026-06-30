@@ -198,6 +198,9 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
     // Dialog Toggle States
     val showSongSelectorDialog = remember { mutableStateOf(false) }
     val showShareDialog = remember { mutableStateOf(false) }
+    val showReRecordConfirmDialog = remember { mutableStateOf(false) }
+    val showFinishConfirmDialog = remember { mutableStateOf(false) }
+    val hasFinishedCurrentSession = remember { mutableStateOf(false) }
     val showCalibrationDialog = remember { mutableStateOf(false) }
     val isCalibrating = remember { mutableStateOf(false) }
     val calibrationResult = remember { mutableStateOf<Int?>(null) }
@@ -454,6 +457,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
         isRecording.value = true
         isRecordingPaused.value = false
         showPlayerControls.value = false
+        hasFinishedCurrentSession.value = false
 
         // Force player to 0 and begin playback
         exoPlayer.seekTo(0)
@@ -535,6 +539,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                 lastSavedFileName.value = name
                 isProcessingAudio.value = false
                 showShareDialog.value = true
+                hasFinishedCurrentSession.value = true
             },
             onSaveError = {
                 isProcessingAudio.value = false
@@ -605,8 +610,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
             coroutineScope = coroutineScope,
             debugPitchMode = debugPitchMode,
             modifier = modifier,
-            onBack = { showSettingsDialog.value = false },
-            onNavigateToWorks = { showWorksManager.value = true }
+            onBack = { showSettingsDialog.value = false }
         )
     } else {
         // Full Screen Container with WeSing Starry Dark gradient background
@@ -672,6 +676,13 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         onDismissRequest = { showMoreMenu = false },
                         modifier = Modifier.background(Color(0xFF1E1E24))
                     ) {
+                        DropdownMenuItem(
+                            text = { Text("作品管理", color = Color.White) },
+                            onClick = {
+                                showMoreMenu = false
+                                showWorksManager.value = true
+                            }
+                        )
                         DropdownMenuItem(
                             text = { Text("设置", color = Color.White) },
                             onClick = {
@@ -995,6 +1006,55 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         }
                     }
                 }
+
+                // 1.5. Flashing Recording Status indicator overlay
+                if (isRecording.value) {
+                    val blinkAlpha by rememberInfiniteTransition(label = "rec_blink").animateFloat(
+                        initialValue = 0.2f,
+                        targetValue = 1.0f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(600, easing = LinearEasing),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "blink"
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(12.dp)
+                            .background(
+                                color = Color.Black.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = Color(0xFFFF3C55).copy(alpha = 0.3f),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        // Flashing red dot / gray if paused
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .alpha(if (isRecordingPaused.value) 0.5f else blinkAlpha)
+                                .background(
+                                    color = if (isRecordingPaused.value) Color.Gray else Color(0xFFFF2D55),
+                                    shape = CircleShape
+                                )
+                        )
+                        // Flashing text "正在录音"
+                        Text(
+                            text = if (isRecordingPaused.value) "录音已暂停" else "正在录音",
+                            color = if (isRecordingPaused.value) Color.Gray else Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
 
             // 3. WeSing Classic Transparent Console (height 140dp)
@@ -1006,17 +1066,14 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(140.dp)
-                    .background(Color.Transparent)
-                    .padding(vertical = 8.dp),
+                    .background(Color(0xFF120E1C)) // Unified dark background to integrate the bottom UI components into a single layer
+                    .padding(top = 10.dp, bottom = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.SpaceBetween
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 // Horizontal Row of Five buttons
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     // Button 1: 原唱 (DropdownMenu for vocal/backing/practice guide track)
@@ -1186,7 +1243,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         modifier = Modifier
                             .weight(1f)
                             .clickable(enabled = canReRecord && !isProcessingAudio.value) {
-                                reRecordFlow()
+                                showReRecordConfirmDialog.value = true
                             }
                             .padding(vertical = 8.dp)
                     ) {
@@ -1207,14 +1264,23 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                     }
 
                     // Button 5: 完成 (Save and popup dialog)
-                    val canFinish = isRecording.value || lastSavedFilePath.value.isNotEmpty()
+                    // If we have already finished the current session once, we disable it to prevent repeat clicks.
+                    val canFinish = (isRecording.value || lastSavedFilePath.value.isNotEmpty()) && !hasFinishedCurrentSession.value
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
                             .weight(1f)
                             .clickable(enabled = canFinish && !isProcessingAudio.value) {
                                 if (isRecording.value) {
-                                    stopRecordingFlow()
+                                    // Check if progress is not finished yet
+                                    if (currentPosition.longValue < duration.longValue - 2000L) {
+                                        // Pause recording and show confirmation dialog
+                                        isRecordingPaused.value = true
+                                        exoPlayer.pause()
+                                        showFinishConfirmDialog.value = true
+                                    } else {
+                                        stopRecordingFlow()
+                                    }
                                 } else {
                                     showShareDialog.value = true
                                 }
@@ -1238,37 +1304,41 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                     }
                 }
 
-                // Centered Duration label at the bottom
+                // Styled Integrated Time progress capsule at the bottom
                 Row(
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)
-                        .padding(bottom = 4.dp),
+                        .background(Color.White.copy(alpha = 0.08f), shape = RoundedCornerShape(12.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.1f), shape = RoundedCornerShape(12.dp))
+                        .padding(horizontal = 14.dp, vertical = 5.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = formatTime(currentPosition.longValue),
-                        color = Color.White.copy(alpha = 0.5f),
-                        fontSize = 12.sp,
+                        color = Color.White.copy(alpha = 0.8f),
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
                         textAlign = TextAlign.End,
-                        modifier = Modifier.width(50.dp)
+                        modifier = Modifier.width(48.dp)
                     )
                     Text(
                         text = "/",
-                        color = Color.White.copy(alpha = 0.5f),
-                        fontSize = 12.sp,
+                        color = Color.White.copy(alpha = 0.4f),
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         textAlign = TextAlign.Center,
-                        modifier = Modifier.width(16.dp)
+                        modifier = Modifier.width(14.dp)
                     )
                     Text(
                         text = formatTime(duration.longValue),
-                        color = Color.White.copy(alpha = 0.5f),
-                        fontSize = 12.sp,
+                        color = Color.White.copy(alpha = 0.8f),
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
                         textAlign = TextAlign.Start,
-                        modifier = Modifier.width(50.dp)
+                        modifier = Modifier.width(48.dp)
                     )
                 }
             }
@@ -1278,6 +1348,178 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
 
 
     }
+    }
+
+    if (showReRecordConfirmDialog.value) {
+        Dialog(onDismissRequest = { showReRecordConfirmDialog.value = false }) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFF1C130E), // Warm dark brown/black matching WeSing dialog style
+                modifier = Modifier
+                    .width(280.dp)
+                    .padding(8.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFF3C55).copy(alpha = 0.25f)),
+                shadowElevation = 12.dp
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    // Message Prompt
+                    Text(
+                        text = "您确定放弃当前录音重新开始吗？",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 24.dp)
+                    )
+
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+
+                    // Buttons Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Cancel Button
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .clickable { showReRecordConfirmDialog.value = false },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "取消",
+                                color = Color.White.copy(alpha = 0.7f),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        // Vertical Divider line
+                        Box(
+                            modifier = Modifier
+                                .width(0.8.dp)
+                                .height(44.dp)
+                                .background(Color.White.copy(alpha = 0.12f))
+                        )
+
+                        // Confirm Button
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .clickable {
+                                    showReRecordConfirmDialog.value = false
+                                    reRecordFlow()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "确定",
+                                color = Color(0xFFFF3C55), // WeSing Red Accent
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showFinishConfirmDialog.value) {
+        Dialog(onDismissRequest = {
+            showFinishConfirmDialog.value = false
+            isRecordingPaused.value = false
+            exoPlayer.play()
+        }) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFF1C130E), // Warm dark brown/black matching WeSing dialog style
+                modifier = Modifier
+                    .width(280.dp)
+                    .padding(8.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFF3C55).copy(alpha = 0.25f)),
+                shadowElevation = 12.dp
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    // Message Prompt
+                    Text(
+                        text = "作品还没有唱完，确认完成吗？",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 24.dp)
+                    )
+
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+
+                    // Buttons Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Cancel Button
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .clickable {
+                                    showFinishConfirmDialog.value = false
+                                    isRecordingPaused.value = false
+                                    exoPlayer.play()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "取消",
+                                color = Color.White.copy(alpha = 0.7f),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        // Vertical Divider line
+                        Box(
+                            modifier = Modifier
+                                .width(0.8.dp)
+                                .height(44.dp)
+                                .background(Color.White.copy(alpha = 0.12f))
+                        )
+
+                        // Confirm Button
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .clickable {
+                                    showFinishConfirmDialog.value = false
+                                    stopRecordingFlow()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "确定",
+                                color = Color(0xFFFF3C55), // WeSing Red Accent
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // A. "选歌" Dialog (Pop-up Settings configuration)
@@ -2608,8 +2850,7 @@ fun SettingsScreen(
     coroutineScope: CoroutineScope,
     debugPitchMode: MutableState<Boolean>,
     modifier: Modifier = Modifier,
-    onBack: () -> Unit,
-    onNavigateToWorks: () -> Unit
+    onBack: () -> Unit
 ) {
     val scrollState = rememberScrollState()
     val sampleRateState = remember { mutableStateOf(prefs.getInt("audio_sample_rate", 44100)) }
@@ -2653,52 +2894,6 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
-            // Works Management Entrance Card
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1C1E)),
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onNavigateToWorks() }
-                        .padding(16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Folder,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Column {
-                            Text(
-                                text = "作品管理",
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "管理、试听与分享您的录音作品",
-                                color = Color.Gray,
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
-                    Icon(
-                        imageVector = Icons.Default.ArrowForward,
-                        contentDescription = null,
-                        tint = Color.Gray,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
             // Section 1: 音频延迟校准
             Text(
                 text = "硬件设备校准",
