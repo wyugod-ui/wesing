@@ -1321,16 +1321,17 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
-                        textAlign = TextAlign.End,
-                        modifier = Modifier.width(48.dp)
+                        maxLines = 1,
+                        softWrap = false
                     )
                     Text(
                         text = "/",
                         color = Color.White.copy(alpha = 0.4f),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.width(14.dp)
+                        modifier = Modifier.padding(horizontal = 6.dp),
+                        maxLines = 1,
+                        softWrap = false
                     )
                     Text(
                         text = formatTime(duration.longValue),
@@ -1338,8 +1339,8 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
-                        textAlign = TextAlign.Start,
-                        modifier = Modifier.width(48.dp)
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -2555,6 +2556,7 @@ private fun encodePcmToFormat(
     val inputBuffer = ByteArray(4096)
     var isPcmEof = false
     var isEncoderEof = false
+    var presentationTimeUs = 0L
 
     try {
         while (!isEncoderEof) {
@@ -2570,14 +2572,16 @@ private fun encodePcmToFormat(
                         if (bytesRead <= 0) {
                             isPcmEof = true
                             codec.queueInputBuffer(
-                                inputIndex, 0, 0, 0L,
+                                inputIndex, 0, 0, presentationTimeUs,
                                 MediaCodec.BUFFER_FLAG_END_OF_STREAM
                             )
                         } else {
                             codecBuffer.put(inputBuffer, 0, bytesRead)
                             codec.queueInputBuffer(
-                                inputIndex, 0, bytesRead, 0L, 0
+                                inputIndex, 0, bytesRead, presentationTimeUs, 0
                             )
+                            val numSamples = bytesRead / 2 // 16-bit Mono = 2 bytes per sample
+                            presentationTimeUs += (numSamples.toLong() * 1000000L) / sampleRate
                         }
                         madeProgress = true
                     }
