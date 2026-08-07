@@ -1,6 +1,7 @@
 package com.example.kore.midi
 
 import kotlin.math.abs
+import kotlin.math.floor
 
 /**
  * 格式化后的时间轴标准音符
@@ -21,6 +22,17 @@ data class RawMidiData(
     val startTick: Long,
     val durationTick: Long,
     val pitch: Int
+)
+
+data class MidiTempoEvent(
+    val tick: Long,
+    val microsecondsPerQuarterNote: Int
+)
+
+data class ParsedMidiFile(
+    val ppq: Int,
+    val notes: List<RawMidiData>,
+    val tempoEvents: List<MidiTempoEvent>
 )
 
 /**
@@ -58,6 +70,62 @@ object MidiTimeConverter {
             StandardMidiNote(startTimeMs, endTimeMs, raw.pitch)
         }
     }
+
+    fun convertTicksToMs(
+        rawNotes: List<RawMidiData>,
+        tempoEvents: List<MidiTempoEvent>,
+        ppq: Int
+    ): List<StandardMidiNote> {
+        if (ppq <= 0) return emptyList()
+
+        val normalizedTempos = buildList {
+            add(MidiTempoEvent(0L, DEFAULT_TEMPO_US_PER_QUARTER))
+            addAll(
+                tempoEvents
+                    .filter { it.tick >= 0L && it.microsecondsPerQuarterNote > 0 }
+                    .sortedBy { it.tick }
+            )
+        }.groupBy { it.tick }
+            .map { (_, eventsAtTick) -> eventsAtTick.last() }
+            .sortedBy { it.tick }
+
+        fun tickToMilliseconds(targetTick: Long): Long {
+            if (targetTick <= 0L) return 0L
+
+            var elapsedMicroseconds = 0.0
+            var segmentStartTick = 0L
+            var tempoUsPerQuarter = DEFAULT_TEMPO_US_PER_QUARTER
+
+            for (tempoEvent in normalizedTempos) {
+                if (tempoEvent.tick <= segmentStartTick) {
+                    tempoUsPerQuarter = tempoEvent.microsecondsPerQuarterNote
+                    continue
+                }
+                if (tempoEvent.tick >= targetTick) break
+
+                elapsedMicroseconds += (tempoEvent.tick - segmentStartTick).toDouble() *
+                    tempoUsPerQuarter.toDouble() / ppq.toDouble()
+                segmentStartTick = tempoEvent.tick
+                tempoUsPerQuarter = tempoEvent.microsecondsPerQuarterNote
+            }
+
+            elapsedMicroseconds += (targetTick - segmentStartTick).toDouble() *
+                tempoUsPerQuarter.toDouble() / ppq.toDouble()
+            return (elapsedMicroseconds / 1000.0).toLong()
+        }
+
+        return rawNotes
+            .sortedWith(compareBy<RawMidiData> { it.startTick }.thenBy { it.pitch })
+            .map { raw ->
+                StandardMidiNote(
+                    startTimeMs = tickToMilliseconds(raw.startTick),
+                    endTimeMs = tickToMilliseconds(raw.startTick + raw.durationTick),
+                    pitch = raw.pitch
+                )
+            }
+    }
+
+    private const val DEFAULT_TEMPO_US_PER_QUARTER = 500_000
 }
 
 /**
@@ -67,20 +135,40 @@ class MidiScoreEngine(
     private val midiTimeline: List<StandardMidiNote>,
     private val latencyMs: Int // 联动传入：当前测出来的硬件延迟毫秒数
 ) {
+    private val sortedTimeline = midiTimeline.sortedWith(
+        compareBy<StandardMidiNote> { it.startTimeMs }
+            .thenBy { it.endTimeMs }
+            .thenBy { it.pitch }
+    )
+    private var noteCursor = 0
+    private var lastLookupTimeMs: Long? = null
+    private var lastCreditedFrameEndMs: Double? = null
+    private var accumulatedScore = 0.0
+    private var emittedScore = 0
+
     /**
      * 输入当前伴奏播放器的毫秒进度与大爷唱出的真实频率，输出打分判定
      * @param currentPlayTimeMs 播放器当前的进度 (player.currentPosition)
      * @param userHz 麦克风实时测出的大爷发声赫兹
      */
-    fun evaluatePitchRealTime(currentPlayTimeMs: Long, userHz: Float): ScoreResult {
+    fun evaluatePitchRealTime(
+        currentPlayTimeMs: Long,
+        userHz: Float,
+        analyzedFrameDurationMs: Double = DEFAULT_ANALYSIS_FRAME_MS
+    ): ScoreResult {
         // 1. 通过减去硬件延迟，修正实际发音的绝对时间戳
         val correctedVoiceTimeMs = currentPlayTimeMs - latencyMs
 
         // 2. 检索当前修正时间戳下对应的标准音符
-        val expectedNote = midiTimeline.find { correctedVoiceTimeMs in it.startTimeMs..it.endTimeMs }
+        val expectedNote = findExpectedNote(correctedVoiceTimeMs)
+
+        val boundedFrameDuration = analyzedFrameDurationMs.coerceIn(1.0, MAX_CREDIT_INTERVAL_MS)
+        val frameStartMs = correctedVoiceTimeMs - boundedFrameDuration / 2.0
+        val frameEndMs = correctedVoiceTimeMs + boundedFrameDuration / 2.0
 
         // 如果用户未发音，判定为 MISS 且不打分
         if (userHz <= 0f) {
+            advanceScoringWindow(frameEndMs)
             return ScoreResult(ScoreState.MISS, 0, 0, expectedNote?.pitch ?: 0, 0f)
         }
 
@@ -90,68 +178,155 @@ class MidiScoreEngine(
 
         // 如果当前没有标准音符（属于空拍/伴奏间奏段），我们依然返回用户的真实音高，但判定为 MISS 且得分增量为 0
         if (expectedNote == null) {
+            advanceScoringWindow(frameEndMs)
             return ScoreResult(ScoreState.MISS, 0, userMidiPitch, 0, 0f)
         }
 
-        // 4. 支持高一个八度或低一个八度比对，并在此基础上计算偏差与判定得分
-        val targetPitches = listOf(expectedNote.pitch - 12, expectedNote.pitch, expectedNote.pitch + 12)
-        val closestExpectedPitch = targetPitches.minByOrNull { abs(userPitchFraction - it) } ?: expectedNote.pitch
-
-        // 5. 计算相对于最接近期望音高值的偏差（单位：半音）
+        // 4. 只匹配标准音及其相邻高低八度三个离散点。
+        val closestExpectedPitch = closestSupportedOctavePitch(userPitchFraction, expectedNote.pitch)
         val pitchDeviation = (userPitchFraction - closestExpectedPitch).toFloat()
         val absDeviation = abs(pitchDeviation)
 
-        // 6. 得分判定规则
-        //    - 偏差在 50 音分（0.5 半音）以内判定为 PERFECT，得 10 分
-        //    - 偏差在 90 音分（0.9 半音）以内判定为 GOOD，得 5 分
+        // 5. 得分判定规则
+        //    - 偏差在 30 音分（0.3 半音）以内判定为 PERFECT，得 10 分
+        //    - 偏差在 60 音分（0.6 半音）以内判定为 GOOD，得 5 分
         //    - 超过则判定为 MISS，得 0 分
-        return when {
-            absDeviation <= 0.5f -> ScoreResult(ScoreState.PERFECT, 10, userMidiPitch, closestExpectedPitch, pitchDeviation)
-            absDeviation <= 0.9f -> ScoreResult(ScoreState.GOOD, 5, userMidiPitch, closestExpectedPitch, pitchDeviation)
-            else -> ScoreResult(ScoreState.MISS, 0, userMidiPitch, closestExpectedPitch, pitchDeviation)
+        val scoreState = when {
+            absDeviation <= PERFECT_TOLERANCE_SEMITONES -> ScoreState.PERFECT
+            absDeviation <= GOOD_TOLERANCE_SEMITONES -> ScoreState.GOOD
+            else -> ScoreState.MISS
         }
+        val scoreDelta = accumulateTimeWeightedScore(
+            frameStartMs = frameStartMs,
+            frameEndMs = frameEndMs,
+            expectedNote = expectedNote,
+            scoreState = scoreState
+        )
+        return ScoreResult(scoreState, scoreDelta, userMidiPitch, closestExpectedPitch, pitchDeviation)
+    }
+
+    private fun accumulateTimeWeightedScore(
+        frameStartMs: Double,
+        frameEndMs: Double,
+        expectedNote: StandardMidiNote,
+        scoreState: ScoreState
+    ): Int {
+        val previousFrameEnd = lastCreditedFrameEndMs
+        val nonOverlappingStart = maxOf(frameStartMs, previousFrameEnd ?: frameStartMs)
+        lastCreditedFrameEndMs = maxOf(previousFrameEnd ?: frameEndMs, frameEndMs)
+
+        val overlapStart = maxOf(nonOverlappingStart, expectedNote.startTimeMs.toDouble())
+        val overlapEnd = minOf(frameEndMs, expectedNote.endTimeMs.toDouble())
+        val creditedDurationMs = (overlapEnd - overlapStart).coerceAtLeast(0.0)
+        val qualityMultiplier = when (scoreState) {
+            ScoreState.PERFECT -> 1.0
+            ScoreState.GOOD -> 0.5
+            ScoreState.MISS -> 0.0
+        }
+
+        accumulatedScore += creditedDurationMs * SCORE_POINTS_PER_MS * qualityMultiplier
+        val roundedScore = floor(accumulatedScore).toInt()
+        val delta = (roundedScore - emittedScore).coerceAtLeast(0)
+        emittedScore = roundedScore
+        return delta
+    }
+
+    private fun findExpectedNote(timeMs: Long): StandardMidiNote? {
+        if (lastLookupTimeMs?.let { timeMs < it } == true) {
+            noteCursor = 0
+        }
+        lastLookupTimeMs = timeMs
+
+        while (noteCursor < sortedTimeline.size && sortedTimeline[noteCursor].endTimeMs <= timeMs) {
+            noteCursor++
+        }
+        var index = noteCursor
+        while (index < sortedTimeline.size && sortedTimeline[index].startTimeMs <= timeMs) {
+            val note = sortedTimeline[index]
+            if (timeMs < note.endTimeMs) return note
+            index++
+        }
+        return null
+    }
+
+    private fun advanceScoringWindow(frameEndMs: Double) {
+        val previousFrameEnd = lastCreditedFrameEndMs
+        lastCreditedFrameEndMs = maxOf(previousFrameEnd ?: frameEndMs, frameEndMs)
     }
 
     /**
      * 计算整首歌理论上全部唱准（PERFECT）的最大可能总得分（依据 MIDI 文件计算）
      */
-    fun calculateMaxPerfectScore(sampleRate: Int, bufferSize: Int): Int {
-        val frameDurationMs = (bufferSize / 2.0 / sampleRate) * 1000.0
-        if (frameDurationMs <= 0.0) return 0
+    fun calculateMaxPerfectScore(): Int {
+        if (midiTimeline.isEmpty()) return 0
 
-        // 查找音谱时间轴中的最大结束时间
-        val maxTimeMs = midiTimeline.maxOfOrNull { it.endTimeMs } ?: return 0
+        val sortedNotes = midiTimeline.sortedBy { it.startTimeMs }
+        var mergedStart = sortedNotes.first().startTimeMs
+        var mergedEnd = sortedNotes.first().endTimeMs
+        var totalScorableDurationMs = 0L
 
-        var maxScore = 0
-        var timeMs = 0.0
-        while (timeMs <= maxTimeMs) {
-            // 检查当前时间戳是否落在任何标准音符的区间内
-            val hasNote = midiTimeline.any { timeMs.toLong() in it.startTimeMs..it.endTimeMs }
-            if (hasNote) {
-                maxScore += 10
+        for (note in sortedNotes.drop(1)) {
+            if (note.startTimeMs <= mergedEnd) {
+                mergedEnd = maxOf(mergedEnd, note.endTimeMs)
+            } else {
+                totalScorableDurationMs += (mergedEnd - mergedStart).coerceAtLeast(0L)
+                mergedStart = note.startTimeMs
+                mergedEnd = note.endTimeMs
             }
-            timeMs += frameDurationMs
         }
-        return maxScore
+        totalScorableDurationMs += (mergedEnd - mergedStart).coerceAtLeast(0L)
+        return floor(totalScorableDurationMs * SCORE_POINTS_PER_MS).toInt()
+    }
+
+    companion object {
+        const val PERFECT_TOLERANCE_SEMITONES = 0.3f
+        const val GOOD_TOLERANCE_SEMITONES = 0.6f
+
+        fun closestSupportedOctavePitch(userPitch: Double, expectedPitch: Int): Int {
+            val lowerOctave = expectedPitch - 12
+            val upperOctave = expectedPitch + 12
+            val distanceToLower = abs(userPitch - lowerOctave)
+            val distanceToExpected = abs(userPitch - expectedPitch)
+            val distanceToUpper = abs(userPitch - upperOctave)
+            return when {
+                distanceToLower <= distanceToExpected && distanceToLower <= distanceToUpper -> lowerOctave
+                distanceToUpper < distanceToExpected -> upperOctave
+                else -> expectedPitch
+            }
+        }
+
+        fun deviationFromSupportedOctavePoint(userPitch: Double, expectedPitch: Int): Float {
+            return (userPitch - closestSupportedOctavePitch(userPitch, expectedPitch)).toFloat()
+        }
+
+        private const val SCORE_POINTS_PER_MS = 0.2 // 10 points per 50 ms
+        private const val DEFAULT_ANALYSIS_FRAME_MS = 50.0
+        private const val MAX_CREDIT_INTERVAL_MS = 250.0
     }
 }
 
 /**
  * YIN 音高检测器算法实现
  */
-object YinPitchDetector {
+class YinPitchDetector(maxWindowSize: Int = 2048) {
+    private val windowCapacity = maxWindowSize.coerceAtLeast(4)
+    private val yinBuffer = FloatArray(windowCapacity / 2)
+
     /**
      * 运行 YIN 音高检测算法
      * @param samples 输入的 normalized 单声道 16-bit PCM 数组（范围 [-1.0, 1.0]）
      * @param sampleRate 音频采样率 (Hz)
      * @param threshold 最小周期差分累计阈值（通常为 0.15）
      */
-    fun detect(samples: FloatArray, sampleRate: Int, threshold: Float = 0.15f): Float {
-        val size = samples.size
+    fun detect(
+        samples: FloatArray,
+        sampleCount: Int,
+        sampleRate: Int,
+        threshold: Float = 0.15f
+    ): Float {
+        val size = sampleCount.coerceIn(0, minOf(samples.size, windowCapacity))
         val halfSize = size / 2
-        if (halfSize <= 0) return -1f
-        
-        val yinBuffer = FloatArray(halfSize)
+        if (halfSize < 2 || sampleRate <= 0) return -1f
         
         // Step 1: 差分函数计算 d_t(tau)
         for (tau in 0 until halfSize) {
@@ -229,6 +404,17 @@ object YinPitchDetector {
         
         return -1f
     }
+
+    companion object {
+        fun detect(samples: FloatArray, sampleRate: Int, threshold: Float = 0.15f): Float {
+            return YinPitchDetector(samples.size).detect(
+                samples = samples,
+                sampleCount = samples.size,
+                sampleRate = sampleRate,
+                threshold = threshold
+            )
+        }
+    }
 }
 
 /**
@@ -237,26 +423,31 @@ object YinPitchDetector {
 object MidiFileParser {
     /**
      * 解析标准 MIDI 文件，提取 Ticks 分辨率和所有音符数据
-     * @return Pair<Int, List<RawMidiData>>，第一个值为 PPQ，第二个值为音符列表
+     * @return MIDI 时基、音符及完整 Tempo Map
      */
-    fun parseMidi(inputStream: java.io.InputStream): Pair<Int, List<RawMidiData>> {
+    fun parseMidi(inputStream: java.io.InputStream): ParsedMidiFile {
         val rawNotes = mutableListOf<RawMidiData>()
-        val activeNotes = mutableMapOf<Int, Long>() // pitch -> startTick
+        val tempoEvents = mutableListOf<MidiTempoEvent>()
+        val activeNotes = mutableMapOf<Int, Long>()
         var ppq = 480 // 默认值
         
         try {
             val header = ByteArray(4)
             if (inputStream.read(header) != 4 || String(header) != "MThd") {
-                return Pair(ppq, emptyList())
+                return ParsedMidiFile(ppq, emptyList(), emptyList())
             }
             
             // 读取 header length (4 字节)
             val headerLength = (inputStream.read() shl 24) or (inputStream.read() shl 16) or (inputStream.read() shl 8) or inputStream.read()
-            val format = (inputStream.read() shl 8) or inputStream.read()
+            inputStream.read() // format high byte
+            inputStream.read() // format low byte
             val numTracks = (inputStream.read() shl 8) or inputStream.read()
             val division = (inputStream.read() shl 8) or inputStream.read()
-            
-            ppq = division and 0x7FFF
+
+            if (division and 0x8000 != 0) {
+                return ParsedMidiFile(ppq, emptyList(), emptyList())
+            }
+            ppq = division.coerceAtLeast(1)
             
             // 跳过其余的 MThd 字节
             val remainingHeader = headerLength - 6
@@ -303,9 +494,10 @@ object MidiFileParser {
                     
                     var status = trackBytes[pos++].toInt() and 0xFF
                     if (status < 0x80) {
+                        if (runningStatus == 0) break
                         status = runningStatus
                         pos-- // 回退
-                    } else {
+                    } else if (status in 0x80..0xEF) {
                         runningStatus = status
                     }
                     
@@ -313,42 +505,56 @@ object MidiFileParser {
                     
                     if (status == 0xFF) {
                         // Meta Event
+                        if (pos >= trackBytes.size) break
                         val metaType = trackBytes[pos++].toInt() and 0xFF
                         val metaLength = readVarLen().toInt()
-                        pos += metaLength // 跳过非音高相关的 Meta 消息
-                    } else if (eventType == 0xF0) {
+                        val metaEnd = (pos + metaLength).coerceAtMost(trackBytes.size)
+                        if (metaType == 0x51 && metaLength >= 3 && pos + 2 < trackBytes.size) {
+                            val tempo = ((trackBytes[pos].toInt() and 0xFF) shl 16) or
+                                ((trackBytes[pos + 1].toInt() and 0xFF) shl 8) or
+                                (trackBytes[pos + 2].toInt() and 0xFF)
+                            if (tempo > 0) tempoEvents.add(MidiTempoEvent(absoluteTick, tempo))
+                        }
+                        pos = metaEnd
+                    } else if (status == 0xF0 || status == 0xF7) {
                         // SysEx Event
                         val sysexLength = readVarLen().toInt()
-                        pos += sysexLength
+                        pos = (pos + sysexLength).coerceAtMost(trackBytes.size)
                     } else {
                         // Voice Event
+                        val channel = status and 0x0F
                         when (eventType) {
                             0x90 -> {
+                                if (pos + 1 >= trackBytes.size) break
                                 val pitch = trackBytes[pos++].toInt() and 0xFF
                                 val velocity = trackBytes[pos++].toInt() and 0xFF
+                                val noteKey = (t shl 12) or (channel shl 8) or pitch
                                 if (velocity > 0) {
-                                    activeNotes[pitch] = absoluteTick
+                                    activeNotes[noteKey] = absoluteTick
                                 } else {
-                                    val start = activeNotes.remove(pitch)
+                                    val start = activeNotes.remove(noteKey)
                                     if (start != null) {
                                         rawNotes.add(RawMidiData(start, absoluteTick - start, pitch))
                                     }
                                 }
                             }
                             0x80 -> {
+                                if (pos + 1 >= trackBytes.size) break
                                 val pitch = trackBytes[pos++].toInt() and 0xFF
-                                val velocity = trackBytes[pos++].toInt() and 0xFF
-                                val start = activeNotes.remove(pitch)
+                                pos++ // velocity
+                                val noteKey = (t shl 12) or (channel shl 8) or pitch
+                                val start = activeNotes.remove(noteKey)
                                 if (start != null) {
                                     rawNotes.add(RawMidiData(start, absoluteTick - start, pitch))
                                 }
                             }
                             0xA0, 0xB0, 0xE0 -> {
-                                pos += 2
+                                pos = (pos + 2).coerceAtMost(trackBytes.size)
                             }
                             0xC0, 0xD0 -> {
-                                pos += 1
+                                pos = (pos + 1).coerceAtMost(trackBytes.size)
                             }
+                            else -> break
                         }
                     }
                 }
@@ -361,6 +567,10 @@ object MidiFileParser {
             } catch (e: Exception) {}
         }
         
-        return Pair(ppq, rawNotes)
+        return ParsedMidiFile(
+            ppq = ppq,
+            notes = rawNotes.sortedWith(compareBy<RawMidiData> { it.startTick }.thenBy { it.pitch }),
+            tempoEvents = tempoEvents.sortedBy { it.tick }
+        )
     }
 }

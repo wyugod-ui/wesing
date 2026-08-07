@@ -3,25 +3,31 @@ package com.example.kore
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,8 +43,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -77,11 +91,16 @@ import java.nio.ByteBuffer
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         setContent {
             KoreTheme {
                 Scaffold(
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier.fillMaxSize(),
+                    containerColor = Color(0xFF1E1A2A),
+                    contentColor = Color.White
                 ) { innerPadding ->
                     KaraokeScreen(
                         modifier = Modifier
@@ -169,6 +188,26 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
         hasBackingFile.value = assetsList.contains("${song}_i.mp3")
         hasPracticeFile.value = assetsList.contains("${song}_a.mp3")
         hasMidiFile.value = assetsList.contains("${song}_m.mid")
+
+        val savedSongNoLongerExists = !hasVideoFile.value &&
+            !hasVocalFile.value &&
+            !hasBackingFile.value &&
+            !hasPracticeFile.value &&
+            !hasMidiFile.value
+        if (savedSongNoLongerExists && song != defaultSong) {
+            songTitle.value = defaultSong
+            videoUri.value = Uri.parse("asset:///test_streams/${defaultSong}_v.mp4")
+            vocalAudioUri.value = Uri.parse("asset:///test_streams/${defaultSong}_v.mp3")
+            backingAudioUri.value = Uri.parse("asset:///test_streams/${defaultSong}_i.mp3")
+            practiceAudioUri.value = Uri.parse("asset:///test_streams/${defaultSong}_a.mp3")
+            prefs.edit()
+                .putString("song_title", defaultSong)
+                .putString("video_uri", videoUri.value.toString())
+                .putString("vocal_audio_uri", vocalAudioUri.value.toString())
+                .putString("backing_audio_uri", backingAudioUri.value.toString())
+                .putString("practice_audio_uri", practiceAudioUri.value.toString())
+                .apply()
+        }
     }
 
     // Audio track selection safety drift
@@ -476,12 +515,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
         // Calculate maxScore only if midiTimeline changes (to avoid redundant calculations)
         if (midiTimeline != lastMidiTimeline) {
             lastMidiTimeline = midiTimeline
-            val sampleRate = prefs.getInt("audio_sample_rate", 44100)
-            val channelConfig = android.media.AudioFormat.CHANNEL_IN_MONO
-            val audioFormat = android.media.AudioFormat.ENCODING_PCM_16BIT
-            val minBufferSize = android.media.AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-            val bufferSize = (minBufferSize * 2).coerceAtLeast(2048)
-            maxScore.intValue = engineInstance.calculateMaxPerfectScore(sampleRate, bufferSize)
+            maxScore.intValue = engineInstance.calculateMaxPerfectScore()
         }
 
         liveScore.intValue = 0
@@ -897,26 +931,25 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                             )
                         }
 
-                        // SeekBar occupying the rest of the horizontal space
-                        Slider(
+                        // Keep the seek bar rendering stable across OEM themes and display densities.
+                        PlaybackSeekBar(
                             value = currentPosition.longValue.toFloat(),
                             onValueChange = { newValue ->
                                 currentPosition.longValue = newValue.toLong()
                                 exoPlayer.seekTo(newValue.toLong())
                             },
                             valueRange = 0f..duration.longValue.toFloat().coerceAtLeast(1f),
-                            colors = SliderDefaults.colors(
-                                thumbColor = Color.White,
-                                activeTrackColor = Color.White,
-                                inactiveTrackColor = Color.Gray.copy(alpha = 0.5f)
-                            ),
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
 
-                // Real-time pitch debug panel
-                if (debugPitchMode.value && isRecording.value && hasMidiFile.value) {
+                // Real-time pitch debug panel. Keep it visible while the mode is enabled so
+                // users can verify the MIDI timeline before starting a recording.
+                if (debugPitchMode.value && hasMidiFile.value) {
+                    val debugMidiTimeline = remember(songTitle.value) {
+                        loadMidiTimeline(context, songTitle.value)
+                    }
                     Card(
                         colors = CardDefaults.cardColors(containerColor = Color.Black.copy(alpha = 0.75f)),
                         border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF6200EE)),
@@ -946,7 +979,13 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text("期待音高 (Expected):", color = Color.Gray, fontSize = 11.sp)
-                                val expMidi = expectedPitchMidi.intValue
+                                val expMidi = if (expectedPitchMidi.intValue > 0) {
+                                    expectedPitchMidi.intValue
+                                } else {
+                                    debugMidiTimeline.find {
+                                        currentPosition.longValue in it.startTimeMs..it.endTimeMs
+                                    }?.pitch ?: 0
+                                }
                                 val expHz = if (expMidi > 0) {
                                     val hz = 440.0 * Math.pow(2.0, (expMidi - 69.0) / 12.0)
                                     String.format(java.util.Locale.US, "%.1f Hz", hz)
@@ -1003,6 +1042,35 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                                     fontWeight = FontWeight.Bold
                                 )
                             }
+                        }
+                    }
+                } else if (debugPitchMode.value) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color.Black.copy(alpha = 0.82f)),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFF9500)),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 8.dp, start = 16.dp, end = 16.dp)
+                            .fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "音符校准模式不可用",
+                                color = Color(0xFFFFCC00),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "当前歌曲缺少 ${songTitle.value}_m.mid",
+                                color = Color.White.copy(alpha = 0.8f),
+                                fontSize = 11.sp,
+                                textAlign = TextAlign.Center
+                            )
                         }
                     }
                 }
@@ -1084,6 +1152,7 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         "practice" -> "练习示范"
                         else -> "原唱"
                     }
+                    val selectedSourceColor = Color(0xFFFFCC00)
                     Box(
                         modifier = Modifier.weight(1f),
                         contentAlignment = Alignment.Center
@@ -1099,14 +1168,14 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Mic,
-                                contentDescription = "原唱",
-                                tint = if (audioTrackMode.value != "backing") Color(0xFFFFCC00) else Color.White,
+                                contentDescription = currentSourceLabel,
+                                tint = selectedSourceColor,
                                 modifier = Modifier.size(24.dp)
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
                                 text = currentSourceLabel,
-                                color = if (audioTrackMode.value != "backing") Color(0xFFFFCC00) else Color.White.copy(alpha = 0.8f),
+                                color = selectedSourceColor,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1
@@ -1120,7 +1189,13 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                         ) {
                             if (hasVocalFile.value) {
                                 DropdownMenuItem(
-                                    text = { Text("人声示范", color = Color.White, fontSize = 14.sp) },
+                                    text = {
+                                        Text(
+                                            "人声示范",
+                                            color = if (audioTrackMode.value == "vocal") selectedSourceColor else Color.White,
+                                            fontSize = 14.sp
+                                        )
+                                    },
                                     onClick = {
                                         audioTrackMode.value = "vocal"
                                         showAudioSourceMenu = false
@@ -1129,7 +1204,13 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                             }
                             if (hasBackingFile.value) {
                                 DropdownMenuItem(
-                                    text = { Text("伴奏示范", color = Color.White, fontSize = 14.sp) },
+                                    text = {
+                                        Text(
+                                            "伴奏示范",
+                                            color = if (audioTrackMode.value == "backing") selectedSourceColor else Color.White,
+                                            fontSize = 14.sp
+                                        )
+                                    },
                                     onClick = {
                                         audioTrackMode.value = "backing"
                                         showAudioSourceMenu = false
@@ -1138,7 +1219,13 @@ fun KaraokeScreen(modifier: Modifier = Modifier) {
                             }
                             if (hasPracticeFile.value) {
                                 DropdownMenuItem(
-                                    text = { Text("练习示范", color = Color.White, fontSize = 14.sp) },
+                                    text = {
+                                        Text(
+                                            "练习示范",
+                                            color = if (audioTrackMode.value == "practice") selectedSourceColor else Color.White,
+                                            fontSize = 14.sp
+                                        )
+                                    },
                                     onClick = {
                                         audioTrackMode.value = "practice"
                                         showAudioSourceMenu = false
@@ -2279,38 +2366,74 @@ private fun startAudioRecording(
             e.printStackTrace()
         }
 
+        val mainHandler = Handler(Looper.getMainLooper())
         activeRecordJob = CoroutineScope(Dispatchers.IO).launch {
             val buffer = ByteArray(bufferSize)
+            val maxAnalysisSamples = 2048
+            val analysisSamples = FloatArray(maxAnalysisSamples)
+            val pitchDetector = com.example.kore.midi.YinPitchDetector(maxAnalysisSamples)
+            val audioTimestamp = AudioTimestamp()
+            var totalFramesRead = 0L
             try {
                 tempFile.outputStream().use { fos ->
                     while (isRecordingState.value) {
                         val readBytes = recordInstance.read(buffer, 0, buffer.size)
                         if (readBytes > 0) {
+                            val readCompletedNanos = System.nanoTime()
+                            val framesRead = readBytes / 2
+                            totalFramesRead += framesRead
+                            val analysisSampleCount = framesRead.coerceAtMost(maxAnalysisSamples)
+                            val analysisStartSample = framesRead - analysisSampleCount
+                            val analysisFrameDurationMs =
+                                analysisSampleCount.toDouble() * 1000.0 / sampleRate.toDouble()
+                            val analysisCenterFrame = totalFramesRead - analysisSampleCount / 2L
+
+                            var sampleCenterNanos = readCompletedNanos -
+                                (analysisFrameDurationMs * 500_000.0).toLong()
+                            if (recordInstance.getTimestamp(
+                                    audioTimestamp,
+                                    AudioTimestamp.TIMEBASE_MONOTONIC
+                                ) == AudioRecord.SUCCESS
+                            ) {
+                                val frameOffset = analysisCenterFrame - audioTimestamp.framePosition
+                                val timestampCandidate = audioTimestamp.nanoTime +
+                                    (frameOffset.toDouble() * 1_000_000_000.0 / sampleRate).toLong()
+                                if (kotlin.math.abs(timestampCandidate - readCompletedNanos) <= 2_000_000_000L) {
+                                    sampleCenterNanos = timestampCandidate
+                                }
+                            }
+
                             if (!isRecordingPausedState.value) {
                                 fos.write(buffer, 0, readBytes)
 
                                 // Real-time amplitude calculation for visual animations (16-bit PCM Mono)
                                 var maxAmp = 0
-                                val floatSamples = FloatArray(readBytes / 2)
                                 for (i in 0 until readBytes step 2) {
                                     if (i + 1 < readBytes) {
                                         val sample = (buffer[i + 1].toInt() shl 8) or (buffer[i].toInt() and 0xff)
-                                        val absSample = kotlin.math.abs(sample)
-                                        if (absSample > maxAmp) {
-                                            maxAmp = absSample
+                                        val sampleIndex = i / 2
+                                        if (sampleIndex >= analysisStartSample) {
+                                            val absSample = kotlin.math.abs(sample)
+                                            if (absSample > maxAmp) {
+                                                maxAmp = absSample
+                                            }
+                                            analysisSamples[sampleIndex - analysisStartSample] =
+                                                sample.toFloat() / 32768.0f
                                         }
-                                        floatSamples[i / 2] = sample.toFloat() / 32768.0f
                                     }
                                 }
                                 // Smoothly assign max amplitude
                                 val ampNormalized = maxAmp.toFloat() / 32768.0f
-                                currentAmplitude.value = ampNormalized.coerceIn(0f, 1f)
 
                                 // Lower threshold: from 0.02f to 0.004f, ensuring extremely fast onset response
                                 val userHz = if (ampNormalized < 0.004f) {
                                     -1f
                                 } else {
-                                    com.example.kore.midi.YinPitchDetector.detect(floatSamples, sampleRate)
+                                    pitchDetector.detect(
+                                        samples = analysisSamples,
+                                        sampleCount = analysisSampleCount,
+                                        sampleRate = sampleRate
+                                    )
                                 }
 
                                 // Direct float pitch calculation, independent of standard MIDI note ranges
@@ -2320,17 +2443,29 @@ private fun startAudioRecording(
                                     -1f
                                 }
                                 
-                                if (scoreEngine != null) {
-                                    CoroutineScope(Dispatchers.Main).launch {
-                                        if (isRecordingState.value && !isRecordingPausedState.value) {
-                                            val currentPos = getCurrentPosition()
-                                            val result = scoreEngine.evaluatePitchRealTime(currentPos, userHz)
-                                            onScoreUpdated(result, userPitchFloatVal)
-                                        }
+                                mainHandler.post {
+                                    currentAmplitude.value = ampNormalized.coerceIn(0f, 1f)
+                                    if (scoreEngine != null &&
+                                        isRecordingState.value &&
+                                        !isRecordingPausedState.value
+                                    ) {
+                                        val elapsedSinceSampleMs =
+                                            ((System.nanoTime() - sampleCenterNanos).coerceAtLeast(0L) /
+                                                1_000_000.0)
+                                        val playerPositionAtSampleMs =
+                                            (getCurrentPosition() - elapsedSinceSampleMs)
+                                                .toLong()
+                                                .coerceAtLeast(0L)
+                                        val result = scoreEngine.evaluatePitchRealTime(
+                                            currentPlayTimeMs = playerPositionAtSampleMs,
+                                            userHz = userHz,
+                                            analyzedFrameDurationMs = analysisFrameDurationMs
+                                        )
+                                        onScoreUpdated(result, userPitchFloatVal)
                                     }
                                 }
                             } else {
-                                currentAmplitude.value = 0f
+                                mainHandler.post { currentAmplitude.value = 0f }
                             }
                         } else if (readBytes < 0) {
                             break
@@ -2783,6 +2918,91 @@ private fun getFileNameFromUri(context: Context, uri: Uri): String {
     }
 }
 
+@Composable
+private fun PlaybackSeekBar(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    valueRange: ClosedFloatingPointRange<Float>,
+    modifier: Modifier = Modifier
+) {
+    val rangeStart = valueRange.start
+    val rangeEnd = valueRange.endInclusive
+    val rangeLength = (rangeEnd - rangeStart).coerceAtLeast(0f)
+    val coercedValue = value.coerceIn(rangeStart, rangeEnd)
+    val progress = if (rangeLength > 0f) {
+        (coercedValue - rangeStart) / rangeLength
+    } else {
+        0f
+    }
+    val currentOnValueChange by rememberUpdatedState(onValueChange)
+
+    Canvas(
+        modifier = modifier
+            .height(40.dp)
+            .semantics {
+                progressBarRangeInfo = ProgressBarRangeInfo(coercedValue, valueRange)
+                setProgress { targetValue ->
+                    val newValue = targetValue.coerceIn(rangeStart, rangeEnd)
+                    val changed = newValue != coercedValue
+                    if (changed) currentOnValueChange(newValue)
+                    changed
+                }
+            }
+            .pointerInput(rangeStart, rangeEnd) {
+                val thumbRadius = 7.dp.toPx()
+                val trackWidth = (size.width - thumbRadius * 2f).coerceAtLeast(1f)
+
+                fun updateValue(positionX: Float) {
+                    val fraction = ((positionX - thumbRadius) / trackWidth).coerceIn(0f, 1f)
+                    currentOnValueChange(rangeStart + rangeLength * fraction)
+                }
+
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    updateValue(down.position.x)
+                    down.consume()
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        updateValue(change.position.x)
+                        change.consume()
+                    }
+                }
+            }
+    ) {
+        val thumbRadius = 7.dp.toPx()
+        val trackStroke = 4.dp.toPx()
+        val startX = thumbRadius
+        val endX = (size.width - thumbRadius).coerceAtLeast(startX)
+        val centerY = size.height / 2f
+        val thumbX = startX + (endX - startX) * progress.coerceIn(0f, 1f)
+
+        drawLine(
+            color = Color.Gray.copy(alpha = 0.5f),
+            start = Offset(startX, centerY),
+            end = Offset(endX, centerY),
+            strokeWidth = trackStroke,
+            cap = StrokeCap.Round
+        )
+        if (thumbX > startX) {
+            drawLine(
+                color = Color.White,
+                start = Offset(startX, centerY),
+                end = Offset(thumbX, centerY),
+                strokeWidth = trackStroke,
+                cap = StrokeCap.Round
+            )
+        }
+        drawCircle(
+            color = Color.White,
+            radius = thumbRadius,
+            center = Offset(thumbX, centerY)
+        )
+    }
+}
+
 /**
  * Prepares milliseconds duration strings.
  */
@@ -2807,23 +3027,7 @@ private fun estimateAudioLatency(context: Context): Int {
 
     // 2. 无校准值时，通过系统底层硬件缓冲区与采样率动态估算
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-    var hasWired = false
-    var hasBluetooth = false
-
-    for (device in devices) {
-        when (device.type) {
-            AudioDeviceInfo.TYPE_WIRED_HEADSET,
-            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-            AudioDeviceInfo.TYPE_USB_HEADSET -> {
-                hasWired = true
-            }
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
-                hasBluetooth = true
-            }
-        }
-    }
+    val activeRoute = AudioCalibrator.getActiveRoute(context)
 
     // 读取系统原生低延迟缓冲区大小与采样率
     val framesPerBufferStr = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)
@@ -2838,8 +3042,8 @@ private fun estimateAudioLatency(context: Context): Int {
     val hardwareBufferLatencyMs = (bufferDurationMs * 2.5f).toInt()
 
     return when {
-        hasWired -> (hardwareBufferLatencyMs + 15).coerceIn(35, 80) // 有线耳机典型值 40-55ms
-        hasBluetooth -> 220 // 蓝牙音频协议栈缓存无法预测且波动大，默认使用 220ms 安全估算
+        activeRoute == "wired" -> (hardwareBufferLatencyMs + 15).coerceIn(35, 80) // 有线耳机典型值 40-55ms
+        activeRoute == "bluetooth" -> 220 // 蓝牙音频协议栈缓存无法预测且波动大，默认使用 220ms 安全估算
         else -> (hardwareBufferLatencyMs + 25).coerceIn(50, 110) // 扬声器外放典型值 65-85ms
     }
 }
@@ -3186,21 +3390,24 @@ fun SettingsScreen(
 
                         HorizontalDivider(color = Color(0xFF2C2C2E))
 
-                        // 5. 调试校对模式
+                        // 5. 音符校准模式
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column {
-                                Text("调试校对模式", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Text("实时显示当前音符和用户音高的数字及频率", color = Color.Gray, fontSize = 11.sp)
+                                Text("音符校准模式", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text("返回主界面后显示期望音符、用户音高和偏差", color = Color.Gray, fontSize = 11.sp)
                             }
                             Switch(
                                 checked = debugPitchMode.value,
                                 onCheckedChange = { isChecked ->
                                     debugPitchMode.value = isChecked
                                     prefs.edit().putBoolean("debug_pitch_mode", isChecked).apply()
+                                    if (isChecked) {
+                                        Toast.makeText(context, "已开启，返回主界面查看音符校准面板", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             )
                         }
@@ -3219,6 +3426,7 @@ fun WorksManagementScreen(
     modifier: Modifier = Modifier,
     onBack: () -> Unit
 ) {
+    val currentLocale = LocalConfiguration.current.locales[0]
     val coroutineScope = rememberCoroutineScope()
     val recordsDir = remember { File(context.getExternalFilesDir(null), "Records") }
     val refreshTrigger = remember { mutableStateOf(0) }
@@ -3389,7 +3597,9 @@ fun WorksManagementScreen(
             }
         } else {
             // List of works
-            val sdf = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
+            val sdf = remember(currentLocale) {
+                SimpleDateFormat("yyyy-MM-dd HH:mm", currentLocale)
+            }
             
             Column(
                 modifier = Modifier
@@ -3434,7 +3644,7 @@ fun WorksManagementScreen(
                                     )
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "$dateStr • ${String.format(Locale.getDefault(), "%.2f MB", fileSizeMb)}",
+                                        text = "$dateStr • ${String.format(currentLocale, "%.2f MB", fileSizeMb)}",
                                         color = Color.Gray,
                                         fontSize = 11.sp
                                     )
@@ -3762,16 +3972,19 @@ private fun midiNoteToName(midi: Int): String {
  * 优先从 assets 中加载物理 MIDI 并通过二进制解析器读取，如果不存在则退化为模拟数据
  */
 private fun loadMidiTimeline(context: Context, songTitle: String): List<com.example.kore.midi.StandardMidiNote> {
-    val bpm = 129
     try {
         val fileName = "${songTitle}_m.mid"
         val assetsList = context.assets.list("test_streams") ?: emptyArray()
         if (assetsList.contains(fileName)) {
             val inputStream = context.assets.open("test_streams/$fileName")
-            val (ppq, rawNotes) = com.example.kore.midi.MidiFileParser.parseMidi(inputStream)
-            if (rawNotes.isNotEmpty()) {
-                android.util.Log.d("KoreMidi", "成功解析 MIDI 音符: $fileName, 共 ${rawNotes.size} 个音符")
-                return com.example.kore.midi.MidiTimeConverter.convertTicksToMs(rawNotes, bpm, ppq)
+            val parsedMidi = com.example.kore.midi.MidiFileParser.parseMidi(inputStream)
+            if (parsedMidi.notes.isNotEmpty()) {
+                android.util.Log.d("KoreMidi", "成功解析 MIDI 音符: $fileName, 共 ${parsedMidi.notes.size} 个音符")
+                return com.example.kore.midi.MidiTimeConverter.convertTicksToMs(
+                    rawNotes = parsedMidi.notes,
+                    tempoEvents = parsedMidi.tempoEvents,
+                    ppq = parsedMidi.ppq
+                )
             } else {
                 android.util.Log.e("KoreMidi", "MIDI 文件内容为空: $fileName")
             }
@@ -3801,17 +4014,24 @@ fun ScrollingPitchTimeline(
 ) {
     val isSinging = userPitch > 0f
 
-    // 找到当前时间对应的标准音符（如果有），对用户的发声音高进行八度折叠
-    // 使得视觉指示球在唱高/低八度时能够与乐谱音符条完美对齐
     val tCorrectedForBall = currentPositionMs - latencyMs
     val currentNote = remember(tCorrectedForBall, midiTimeline) {
-        midiTimeline.find { tCorrectedForBall in it.startTimeMs..it.endTimeMs }
+        midiTimeline.find {
+            tCorrectedForBall >= it.startTimeMs && tCorrectedForBall < it.endTimeMs
+        }
     }
-
     val adjustedUserPitch = if (isSinging && currentNote != null) {
-        val diff = userPitch - currentNote.pitch
-        val closestDiff = listOf(diff, diff - 12f, diff + 12f).minByOrNull { kotlin.math.abs(it) } ?: diff
-        currentNote.pitch + closestDiff
+        val pointDeviation = com.example.kore.midi.MidiScoreEngine.deviationFromSupportedOctavePoint(
+            userPitch = userPitch.toDouble(),
+            expectedPitch = currentNote.pitch
+        )
+        if (kotlin.math.abs(pointDeviation) <=
+            com.example.kore.midi.MidiScoreEngine.GOOD_TOLERANCE_SEMITONES
+        ) {
+            currentNote.pitch + pointDeviation
+        } else {
+            userPitch
+        }
     } else {
         userPitch
     }
@@ -3900,17 +4120,20 @@ fun ScrollingPitchTimeline(
                     val y = pitchToY(note.pitch.toFloat())
                     val barHeight = 8.dp.toPx()
 
-                    // 判断该音符是否当前撞线，且用户音高唱准了（支持高/低八度，以及高低八度下的 +/-50音分/90音分判定）
-                    val isCrossing = tCorrected in note.startTimeMs..note.endTimeMs
+                    // 仅匹配标准音及其高低八度三个离散点，不把八度之间视为有效范围。
+                    val isCrossing = tCorrected >= note.startTimeMs && tCorrected < note.endTimeMs
                     
                     val isHit: Boolean
                     val isPerfect: Boolean
                     if (isCrossing && isSinging) {
-                        val diff = userPitch - note.pitch
-                        val closestDiff = listOf(diff, diff - 12f, diff + 12f).minByOrNull { kotlin.math.abs(it) } ?: diff
-                        val absDiff = kotlin.math.abs(closestDiff)
-                        isHit = absDiff <= 0.9f
-                        isPerfect = absDiff <= 0.5f
+                        val absDiff = kotlin.math.abs(
+                            com.example.kore.midi.MidiScoreEngine.deviationFromSupportedOctavePoint(
+                                userPitch = userPitch.toDouble(),
+                                expectedPitch = note.pitch
+                            )
+                        )
+                        isHit = absDiff <= com.example.kore.midi.MidiScoreEngine.GOOD_TOLERANCE_SEMITONES
+                        isPerfect = absDiff <= com.example.kore.midi.MidiScoreEngine.PERFECT_TOLERANCE_SEMITONES
                     } else {
                         isHit = false
                         isPerfect = false
@@ -3938,13 +4161,17 @@ fun ScrollingPitchTimeline(
                 val ballY = pitchToY(smoothUserPitch)
                 val ballRadius = 6.dp.toPx()
 
-                // 判断是否唱准（支持高/低八度音高判定）
-                val matchingNote = midiTimeline.find { tCorrected in it.startTimeMs..it.endTimeMs }
-                val isMatching = matchingNote != null && let {
-                    val diff = userPitch - matchingNote.pitch
-                    val closestDiff = listOf(diff, diff - 12f, diff + 12f).minByOrNull { kotlin.math.abs(it) } ?: diff
-                    kotlin.math.abs(closestDiff) <= 0.9f
+                val matchingNote = midiTimeline.find {
+                    tCorrected >= it.startTimeMs && tCorrected < it.endTimeMs
                 }
+                val isMatching = matchingNote != null &&
+                    kotlin.math.abs(
+                        com.example.kore.midi.MidiScoreEngine.deviationFromSupportedOctavePoint(
+                            userPitch = userPitch.toDouble(),
+                            expectedPitch = matchingNote.pitch
+                        )
+                    ) <=
+                    com.example.kore.midi.MidiScoreEngine.GOOD_TOLERANCE_SEMITONES
 
                 val glowColor = if (isMatching) {
                     Color(0xFF34C759).copy(alpha = 0.4f * ballAlpha) // 唱准发绿光
@@ -4122,5 +4349,3 @@ fun RadarChart(
         }
     }
 }
-
-
